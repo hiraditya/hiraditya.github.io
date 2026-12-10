@@ -38,15 +38,15 @@ main .section-title {
   font-family: var(--font-serif);
   font-size: clamp(2.25rem, 4.2vw, 3.25rem);
   font-weight: 400;
-  line-height: 1.04;
-  letter-spacing: -0.012em;
+  line-height: 1.06;
+  letter-spacing: -0.02em;
   color: var(--ink);
 }
 
 .section-desc {
   max-width: 34rem;
   margin: 0;
-  font-size: 1.05rem;
+  font-size: 1.125rem;
   line-height: 1.55;
   color: var(--muted);
 }
@@ -63,9 +63,9 @@ main .section-title {
 main .display {
   margin: 0 0 1.75rem;
   font-family: var(--font-serif);
-  font-size: clamp(2.75rem, 6.4vw, 5.25rem);
+  font-size: clamp(2.75rem, 5.6vw, 4.75rem);
   font-weight: 400;
-  line-height: 0.98;
+  line-height: 1.02;
   letter-spacing: -0.022em;
   color: inherit;
 }
@@ -79,8 +79,8 @@ main .display--sm {
 .lede {
   max-width: 34rem;
   margin: 0 0 0.25rem;
-  font-size: 1.1rem;
-  line-height: 1.6;
+  font-size: 1.1875rem;
+  line-height: 1.55;
   color: var(--band-muted);
 }
 
@@ -113,7 +113,7 @@ main .display--sm {
   margin-top: 2rem;
 
   .btn-outline-site {
-    height: 44px;
+    height: 48px;
     color: var(--band-text);
     border-color: var(--band-text);
 
@@ -384,9 +384,9 @@ main .display--sm {
 main .card-post-title {
   margin: 1rem 0 0.5rem;
   font-family: var(--font-serif);
-  font-size: 1.15rem;
+  font-size: 1.1875rem;
   font-weight: 400;
-  line-height: 1.22;
+  line-height: 1.25;
   color: var(--ink);
   transition: color 0.15s ease;
 }
@@ -395,8 +395,8 @@ main .card-post-title {
   display: -webkit-box;
   margin: 0 0 0.6rem;
   overflow: hidden;
-  font-size: 0.82rem;
-  line-height: 1.55;
+  font-size: 0.875rem;
+  line-height: 1.5;
   color: var(--muted);
   -webkit-line-clamp: 5;
   -webkit-box-orient: vertical;
@@ -457,14 +457,15 @@ main .card-post-title {
   main & h3 {
     margin: 0 0 0.5rem;
     font-family: var(--font-serif);
-    font-size: 1.3rem;
+    font-size: 1.5rem;
     font-weight: 400;
+    line-height: 1.2;
     color: var(--band-text);
   }
 
   p {
     margin: 0;
-    font-size: 0.9rem;
+    font-size: 1rem;
     line-height: 1.55;
     color: var(--band-muted);
   }
@@ -505,10 +506,12 @@ main .card-post-title {
 
 .box-title,
 main .box-title {
-  margin: 0 0 0.35rem;
+  margin: 0 0 0.5rem;
   font-family: var(--font-serif);
-  font-size: 2rem;
+  font-size: clamp(2.25rem, 3.6vw, 3.25rem);
   font-weight: 400;
+  line-height: 1.06;
+  letter-spacing: -0.02em;
   color: var(--ink);
 
   .box--dark & {
@@ -518,7 +521,7 @@ main .box-title {
 
 .box-sub {
   margin: 0 0 1.5rem;
-  font-size: 0.85rem;
+  font-size: 0.9375rem;
   color: var(--muted);
 
   .box--dark & {
@@ -564,7 +567,7 @@ main .box-title {
 .box-item-title {
   display: block;
   font-family: var(--font-serif);
-  font-size: 1.15rem;
+  font-size: 1.1875rem;
   color: var(--ink);
   transition: color 0.15s ease;
 
@@ -576,8 +579,8 @@ main .box-title {
 .box-item-text {
   display: block;
   margin-top: 0.2rem;
-  font-size: 0.82rem;
-  line-height: 1.5;
+  font-size: 0.9375rem;
+  line-height: 1.55;
   color: var(--muted);
 
   .box--dark & {
@@ -604,7 +607,7 @@ main .box-title {
 .split-main {
   p {
     margin: 0 0 1rem;
-    font-size: 1.1rem;
+    font-size: 1.1875rem;
     line-height: 1.65;
     color: var(--text);
   }

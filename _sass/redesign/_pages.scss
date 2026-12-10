@@ -41,15 +41,15 @@ main .dynamic-title,
   max-width: var(--measure);
 
   .content {
-    font-family: var(--font-serif);
-    font-size: 1.2rem;
-    line-height: 1.68;
+    font-family: var(--font-text);
+    font-size: 1.125rem;
+    line-height: 1.7;
 
     h1,
     h2,
     h3 {
-      font-family: var(--font-serif);
-      font-weight: 500;
+      font-family: var(--font-text);
+      font-weight: 400;
       color: var(--ink);
     }
   }

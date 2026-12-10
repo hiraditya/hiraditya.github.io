@@ -1,5 +1,5 @@
 /*
-  Posts: one narrow column with a large serif title and serif body text.
+  Posts: one narrow column with a large Newsreader title and PT Serif text.
   Code, tables, diagrams and the interface around the text stay sans or
   monospace.
 */
@@ -22,17 +22,17 @@
   main & h1 {
     margin: 0 0 1rem;
     font-family: var(--font-serif);
-    font-size: clamp(2.25rem, 4.8vw, 3.1rem);
+    font-size: clamp(2.25rem, 4.6vw, 2.875rem);
     font-weight: 400;
-    line-height: 1.08;
-    letter-spacing: -0.015em;
+    line-height: 1.15;
+    letter-spacing: -0.01em;
     color: var(--ink);
   }
 
   .post-desc {
     margin: 0 0 1.25rem;
     font-family: var(--font-sans);
-    font-size: 1.15rem;
+    font-size: 1.125rem;
     line-height: 1.5;
     color: var(--muted);
   }
@@ -91,41 +91,37 @@
 
 .post .content {
   margin-top: 2.25rem;
-  font-family: var(--font-serif);
-  font-size: 1.2rem;
-  line-height: 1.68;
+  font-family: var(--font-text);
+  font-size: 1.125rem;
+  line-height: 1.7;
   color: var(--text);
-
-  p,
-  li {
-    font-feature-settings: 'kern', 'liga', 'onum';
-  }
 
   h2,
   h3,
   h4,
   h5 {
-    font-family: var(--font-serif);
-    font-weight: 500;
-    letter-spacing: -0.005em;
+    font-family: var(--font-text);
+    font-weight: 400;
     color: var(--ink);
   }
 
   h2 {
     margin: 3rem 0 1rem;
-    font-size: 1.75rem;
-    line-height: 1.2;
+    font-size: 1.5rem;
+    line-height: 1.3;
   }
 
   h3 {
     margin: 2.25rem 0 0.75rem;
-    font-size: 1.4rem;
+    font-size: 1.25rem;
+    line-height: 1.35;
   }
 
   h4,
   h5 {
     margin: 1.75rem 0 0.5rem;
-    font-size: 1.15rem;
+    font-size: 1.125rem;
+    font-weight: 700;
   }
 
   a:not(.img-link) {
@@ -140,7 +136,7 @@
 
   /* Inline code at the size of the serif text around it. */
   :not(pre) > code {
-    font-size: 0.8em;
+    font-size: 0.85em;
   }
 
   /* Interface-like parts stay in the sans face. */
