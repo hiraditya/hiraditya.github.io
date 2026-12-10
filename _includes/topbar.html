@@ -1,0 +1,109 @@
+<!--
+  The site header. It replaces Chirpy's top bar and takes over the sidebar's
+  navigation and theme switch on wide screens. On the home page it sits on the
+  dark hero band.
+-->
+
+{% assign _home = site.data.home %}
+
+<header
+  id="topbar-wrapper"
+  class="site-header{% if page.layout == 'home' %} site-header--dark{% endif %}"
+  aria-label="Top Bar"
+>
+  <div id="topbar" class="site-container d-flex align-items-center">
+    <button type="button" id="sidebar-trigger" class="btn btn-link" aria-label="Menu">
+      <i class="fas fa-bars fa-fw"></i>
+    </button>
+
+    <a class="wordmark" href="{{ '/' | relative_url }}" aria-label="{{ site.title }}, home">
+      <span class="wordmark-name">{{ site.title | upcase }}<span class="wordmark-cursor">_</span></span>
+      {% if _home.wordmark_sub %}
+        <span class="wordmark-sub">{{ _home.wordmark_sub | upcase }}</span>
+      {% endif %}
+    </a>
+
+    <!-- Chirpy's scripts expect this element; the wordmark does its job here. -->
+    <div id="topbar-title" class="d-none" aria-hidden="true">{{ site.title }}</div>
+
+    <nav class="site-nav" aria-label="Site">
+      <ul>
+        {% for tab in site.tabs %}
+          {% capture tab_name %}{{ tab.url | split: '/' }}{% endcapture %}
+          <li>
+            <a
+              href="{{ tab.url | relative_url }}"
+              {% if tab.url == page.url %}
+                aria-current="page"
+              {% endif %}
+            >
+              {{- site.data.locales[include.lang].tabs.[tab_name] | default: tab.title -}}
+            </a>
+          </li>
+        {% endfor %}
+      </ul>
+    </nav>
+
+    <div class="site-tools d-flex align-items-center">
+      <button type="button" id="search-trigger" class="btn btn-link" aria-label="Search">
+        <i class="fas fa-search fa-fw"></i>
+      </button>
+
+      <search id="search" class="align-items-center">
+        <i class="fas fa-search fa-fw"></i>
+        <input
+          class="form-control"
+          id="search-input"
+          type="search"
+          aria-label="search"
+          autocomplete="off"
+          placeholder="{{ site.data.locales[include.lang].search.hint | capitalize }}..."
+        >
+      </search>
+      <button type="button" class="btn btn-link text-decoration-none" id="search-cancel">
+        {{- site.data.locales[include.lang].search.cancel -}}
+      </button>
+
+      {% unless site.theme_mode == 'light' or site.theme_mode == 'dark' %}
+        <div class="btn-group mode-switch">
+          <button
+            type="button"
+            class="btn btn-link nav-link"
+            aria-label="Switch Mode"
+            id="mode-toggle"
+            data-bs-toggle="dropdown"
+          >
+            <i class="fa-regular fa-sun" data-theme-mode="light"></i>
+            <i class="fa-regular fa-moon" data-theme-mode="dark"></i>
+            <i class="fa-solid fa-display" data-theme-mode="system"></i>
+          </button>
+          <ul class="dropdown-menu dropdown-menu-end rounded-3 mt-1 p-1">
+            <li>
+              <button class="dropdown-item d-flex align-items-center" type="button" data-theme-mode="light">
+                <i class="fa-regular fa-sun" data-theme-mode="light"></i>
+                {{- site.data.locales[include.lang].theme.light -}}
+              </button>
+            </li>
+            <li>
+              <button class="dropdown-item d-flex align-items-center" type="button" data-theme-mode="dark">
+                <i class="fa-regular fa-moon" data-theme-mode="dark"></i>
+                {{- site.data.locales[include.lang].theme.dark -}}
+              </button>
+            </li>
+            <li>
+              <button class="dropdown-item d-flex align-items-center" type="button" data-theme-mode="system">
+                <i class="fa-solid fa-display" data-theme-mode="system"></i>
+                {{- site.data.locales[include.lang].theme.system -}}
+              </button>
+            </li>
+          </ul>
+        </div>
+      {% endunless %}
+
+      <a class="btn-outline-site" href="{{ '/feed.xml' | relative_url }}">
+        <i class="fas fa-rss fa-fw"></i>
+        <span>RSS</span>
+      </a>
+    </div>
+  </div>
+</header>

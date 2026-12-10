@@ -1,0 +1,113 @@
+---
+layout: compress
+---
+
+<!doctype html>
+
+{% include origin-type.html %}
+
+{% include lang.html %}
+
+<!--
+  Overrides the Chirpy default layout. The sidebar is gone on wide screens:
+  navigation lives in the site header, and the sidebar is kept only as the
+  drawer that opens from the menu button on narrow screens. Chirpy's scripts
+  look up #sidebar, #sidebar-trigger, #topbar-title, #search-* and
+  #main-wrapper>.container>.row, so those ids and that nesting stay.
+-->
+<html
+  lang="{{ page.lang | default: site.alt_lang | default: site.lang }}"
+  {%- if site.theme_mode == 'light' or site.theme_mode == 'dark' -%}
+    data-bs-theme="{{ site.theme_mode }}"
+  {%- endif -%}
+>
+  {% include head.html lang=lang %}
+
+  <body class="layout-{{ page.layout | default: 'none' }}">
+    {% include sidebar.html lang=lang %}
+
+    <div id="main-wrapper">
+      {% include topbar.html lang=lang %}
+
+      {%- comment -%}
+        Chirpy's refactor-content wraps images for its lightbox, which turns
+        the home page's avatar into a placeholder box. The home page has no
+        post content, so it skips that pass.
+      {%- endcomment -%}
+      {% if layout.layout == 'default' and page.layout != 'home' %}
+        {% capture _main %}{% include refactor-content.html content=content lang=lang %}{% endcapture %}
+      {% else %}
+        {% capture _main %}{{ content }}{% endcapture %}
+      {% endif %}
+
+      {% if page.layout == 'home' %}
+        <div class="container home-container">
+          <div class="row g-0">
+            <main aria-label="Main Content" class="col-12">
+              {{ _main }}
+            </main>
+          </div>
+
+          {% include_cached search-results.html lang=lang %}
+        </div>
+      {% else %}
+        <div class="container page-container">
+          <div class="row flex-grow-1">
+            {% if layout.panel_includes %}
+              <main aria-label="Main Content" class="col-12 col-xl-9">
+                {{ _main }}
+              </main>
+
+              <aside aria-label="Panel" id="panel-wrapper" class="col-xl-3 text-muted">
+                {% for _include in layout.panel_includes %}
+                  {% assign _include_path = _include | append: '.html' %}
+                  {% include {{ _include_path }} lang=lang %}
+                {% endfor %}
+              </aside>
+            {% else %}
+              <main aria-label="Main Content" class="col-12">
+                {{ _main }}
+              </main>
+            {% endif %}
+          </div>
+
+          {% if layout.tail_includes %}
+            <div class="row">
+              <div id="tail-wrapper" class="col-12{% if layout.panel_includes %} col-xl-9{% endif %}">
+                {% for _include in layout.tail_includes %}
+                  {% assign _include_path = _include | append: '.html' %}
+                  {% include {{ _include_path }} lang=lang %}
+                {% endfor %}
+              </div>
+            </div>
+          {% endif %}
+
+          {% include_cached search-results.html lang=lang %}
+        </div>
+      {% endif %}
+
+      {% include_cached footer.html lang=lang %}
+
+      <aside aria-label="Scroll to Top">
+        <button id="back-to-top" type="button" class="btn btn-lg btn-box-shadow">
+          <i class="fas fa-angle-up"></i>
+        </button>
+      </aside>
+    </div>
+
+    <div id="mask" class="d-none position-fixed w-100 h-100 z-1"></div>
+
+    {% if site.pwa.enabled %}
+      {% include_cached notification.html lang=lang %}
+    {% endif %}
+
+    <!-- Embedded scripts -->
+
+    {% for _include in layout.script_includes %}
+      {% assign _include_path = _include | append: '.html' %}
+      {% include {{ _include_path }} %}
+    {% endfor %}
+
+    {% include_cached search-loader.html lang=lang %}
+  </body>
+</html>

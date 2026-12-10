@@ -1,0 +1,285 @@
+/* Archives, categories, tags, one category or tag, and plain pages. */
+
+$list-pages: '.layout-page, .layout-archives, .layout-categories, .layout-tags, .layout-category, .layout-tag';
+
+:is(#{$list-pages}) main > article {
+  max-width: 52rem;
+  margin-inline: auto;
+}
+
+/* Page titles: large serif, centred, ruled off from what follows. */
+.dynamic-title,
+main .dynamic-title,
+#page-category > h1,
+#page-tag > h1 {
+  display: block !important;
+  margin: clamp(2.5rem, 5vw, 4rem) 0 2.5rem;
+  padding: 0 0 2rem;
+  font-family: var(--font-serif);
+  font-size: clamp(2.75rem, 6vw, 4.5rem);
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  text-align: center;
+  color: var(--ink);
+  border-bottom: 1px solid var(--line);
+
+  > i {
+    display: none;
+  }
+
+  .lead {
+    font-family: var(--font-sans);
+    font-size: 1rem;
+    letter-spacing: 0;
+    vertical-align: super;
+  }
+}
+
+/* Plain pages (About) read like posts. */
+.layout-page main > article {
+  max-width: var(--measure);
+
+  .content {
+    font-family: var(--font-serif);
+    font-size: 1.2rem;
+    line-height: 1.68;
+
+    h1,
+    h2,
+    h3 {
+      font-family: var(--font-serif);
+      font-weight: 500;
+      color: var(--ink);
+    }
+  }
+}
+
+/* A list entry: date in small sans, title in serif ink. */
+%entry-title {
+  font-family: var(--font-serif);
+  font-size: 1.2rem;
+  line-height: 1.35;
+  color: var(--ink);
+  border: 0;
+
+  &:hover {
+    color: var(--accent-text) !important;
+    border: 0 !important;
+  }
+}
+
+/* --- Archives: a ruled list per year instead of a timeline --- */
+
+#archives {
+  padding-left: 0 !important;
+
+  .year {
+    margin: 2.75rem 0 0.75rem;
+    font-family: var(--font-serif);
+    font-size: 2rem;
+    font-weight: 400;
+    color: var(--ink);
+
+    &::before,
+    &::after {
+      display: none;
+    }
+
+    &:first-child {
+      margin-top: 0;
+    }
+  }
+
+  ul {
+    margin: 0;
+    border-top: 1px solid var(--line);
+
+    li {
+      display: flex;
+      align-items: baseline;
+      gap: 0.35rem;
+      margin: 0;
+      padding: 0.85rem 0;
+      font-size: 1rem;
+      line-height: 1.4;
+      white-space: normal;
+      overflow: visible;
+      background: none !important;
+      border-bottom: 1px solid var(--line);
+
+      &::before,
+      &::after {
+        display: none !important;
+      }
+
+      .date {
+        position: static;
+        flex: none;
+        font-size: 0.8rem;
+        color: var(--muted);
+
+        &.day {
+          width: 1.4rem;
+          text-align: right;
+        }
+
+        &.month {
+          width: 2.6rem;
+          margin-right: 0.75rem;
+        }
+      }
+
+      a {
+        @extend %entry-title;
+
+        margin: 0;
+        top: 0;
+        left: 0;
+        white-space: normal;
+
+        /* Chirpy draws the timeline's node here. */
+        &::before {
+          display: none;
+        }
+      }
+    }
+  }
+}
+
+/* --- Categories: ruled boxes, no folder icons --- */
+
+.categories.card {
+  margin-bottom: 1rem;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+
+  .card-header {
+    padding: 1rem 1.25rem;
+    background: transparent;
+    border-color: var(--line);
+
+    > span > a {
+      @extend %entry-title;
+
+      margin-left: 0 !important;
+      font-size: 1.35rem;
+    }
+  }
+
+  .list-group-item {
+    padding: 0.75rem 1.25rem;
+    background: transparent;
+    border-color: var(--line);
+
+    a {
+      @extend %entry-title;
+
+      margin-left: 0 !important;
+      font-size: 1.1rem;
+    }
+  }
+
+  .fa-folder,
+  .fa-folder-open {
+    display: none;
+  }
+
+  .category-trigger {
+    color: var(--muted);
+    border: 0;
+  }
+}
+
+/* --- Tags: square, outlined --- */
+
+#tags {
+  gap: 0.5rem;
+
+  > div {
+    margin: 0;
+  }
+
+  .tag {
+    display: inline-block;
+    margin: 0;
+    padding: 0.4rem 0.7rem;
+    font-size: 0.85rem;
+    color: var(--text);
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 0;
+    box-shadow: none;
+
+    span {
+      margin-left: 0.45rem;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+
+    &:hover {
+      color: var(--ink) !important;
+      background: transparent;
+      border-color: var(--ink) !important;
+    }
+  }
+}
+
+/* --- One category or one tag: a ruled list of posts --- */
+
+#page-category,
+#page-tag {
+  ul {
+    list-style: none;
+    border-top: 1px solid var(--line);
+  }
+
+  ul > li {
+    gap: 1.5rem;
+    padding: 0.85rem 0 !important;
+    line-height: 1.4;
+    border-bottom: 1px solid var(--line);
+
+    /* Chirpy's bullet is a flex item, which centred the title. */
+    &::before {
+      display: none;
+    }
+
+    a {
+      @extend %entry-title;
+    }
+
+    .dash {
+      display: none;
+    }
+
+    time {
+      flex: none;
+      color: var(--muted);
+    }
+  }
+}
+
+/* --- Search results --- */
+
+#search-results {
+  h2 {
+    margin: 1.5rem 0 0.5rem;
+    font-family: var(--font-serif);
+    font-size: 1.35rem;
+    line-height: 1.25;
+  }
+
+  a {
+    font-size: inherit;
+    line-height: inherit;
+    color: var(--ink);
+
+    &:hover {
+      color: var(--accent-text) !important;
+      border-bottom: 0 !important;
+    }
+  }
+}

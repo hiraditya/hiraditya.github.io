@@ -1,0 +1,593 @@
+/*
+  The frame around every page: containers, the header, the drawer that
+  replaces the sidebar, buttons and the footer.
+*/
+
+$lg: 850px; /* Chirpy's lg breakpoint, where its sidebar used to appear */
+
+body {
+  background: var(--paper);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.site-container {
+  width: 100%;
+  max-width: calc(1130px + 2 * var(--gutter));
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* --- Layout: the content no longer sits beside a fixed sidebar --- */
+
+#main-wrapper {
+  margin-left: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+
+  > .container {
+    min-height: 0;
+    flex: 1 0 auto;
+  }
+
+  > .page-container {
+    max-width: calc(1130px + 2 * var(--gutter));
+    padding-inline: var(--gutter);
+  }
+
+  > .home-container {
+    max-width: none;
+    padding: 0;
+
+    > .row {
+      margin: 0;
+    }
+
+    main {
+      padding: 0;
+    }
+  }
+}
+
+/* --- The drawer (Chirpy's #sidebar), for narrow screens only --- */
+
+#sidebar {
+  align-items: stretch !important;
+  padding: 1.5rem 1.5rem 2rem;
+  background: var(--paper);
+  border-right: 1px solid var(--line);
+  z-index: 1060;
+
+  @media (min-width: $lg) {
+    display: none !important;
+  }
+
+  .drawer-head {
+    padding-bottom: 1.5rem;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .drawer-nav ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .drawer-nav a {
+    display: block;
+    padding: 0.85rem 0;
+    border-bottom: 1px solid var(--line);
+    font-family: var(--font-serif);
+    font-size: 1.3rem;
+    color: var(--ink);
+    opacity: 1;
+
+    &[aria-current='page'] {
+      color: var(--accent-text);
+    }
+  }
+
+  .drawer-social {
+    gap: 1rem;
+    padding-top: 1.5rem;
+
+    a {
+      color: var(--muted);
+      font-size: 1.1rem;
+      opacity: 1;
+
+      &:hover {
+        color: var(--ink);
+      }
+    }
+  }
+}
+
+/* --- The wordmark --- */
+
+.wordmark {
+  display: inline-flex;
+  flex-direction: column;
+  line-height: 1.2;
+  letter-spacing: 0.09em;
+  color: var(--ink);
+  text-decoration: none;
+  border: 0;
+
+  &:hover {
+    color: var(--ink);
+  }
+}
+
+.wordmark-name {
+  font-size: 0.95rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.wordmark-sub {
+  font-size: 0.68rem;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.wordmark-cursor {
+  color: var(--accent);
+  margin-left: 0.05em;
+}
+
+/* --- The header --- */
+
+#topbar-wrapper.site-header {
+  position: relative;
+  height: auto;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+  z-index: 20;
+  transition: none;
+}
+
+.site-header #topbar {
+  height: 76px;
+  gap: 1.25rem;
+}
+
+.site-header #sidebar-trigger {
+  display: none;
+  margin-left: -0.5rem;
+  padding: 0.4rem;
+  color: var(--ink);
+
+  @media (max-width: calc($lg - 1px)) {
+    display: block;
+  }
+}
+
+.site-nav {
+  margin-left: auto;
+
+  ul {
+    display: flex;
+    gap: 1.75rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  a {
+    font-size: 0.875rem;
+    color: var(--muted);
+    border: 0;
+
+    &:hover,
+    &[aria-current='page'] {
+      color: var(--ink);
+    }
+  }
+
+  @media (max-width: calc($lg - 1px)) {
+    display: none;
+  }
+}
+
+.site-tools {
+  gap: 0.25rem;
+  margin-left: 0.75rem;
+
+  @media (max-width: calc($lg - 1px)) {
+    margin-left: auto;
+  }
+
+  #search-trigger {
+    color: var(--ink);
+    padding: 0.4rem;
+  }
+
+  search {
+    max-width: 11rem;
+    height: 36px;
+    margin: 0 0.25rem 0 0;
+    border-radius: 0;
+    border: 1px solid var(--line);
+    background: transparent;
+
+    i {
+      color: var(--muted);
+    }
+  }
+
+  #search-input {
+    font-size: 0.85rem;
+    color: var(--ink);
+
+    &::placeholder {
+      color: var(--muted);
+    }
+  }
+
+  #search-cancel {
+    font-size: 0.85rem;
+    color: var(--accent-text);
+  }
+
+  .mode-switch {
+    #mode-toggle {
+      padding: 0.4rem 0.5rem;
+      color: var(--muted);
+
+      &:hover {
+        color: var(--ink);
+      }
+
+      > i {
+        display: none;
+      }
+    }
+
+    .dropdown-menu {
+      min-width: 9rem;
+      font-size: 0.85rem;
+      border: 1px solid var(--line);
+      background: var(--menu-bg);
+
+      .dropdown-item {
+        gap: 0.6rem;
+        color: var(--text);
+        border-radius: 0.375rem;
+
+        &:hover {
+          background: var(--card-hover-bg);
+        }
+      }
+    }
+  }
+
+  .btn-outline-site {
+    margin-left: 0.5rem;
+
+    @media (max-width: 575px) {
+      display: none;
+    }
+  }
+}
+
+/*
+  Search on a narrow screen. Chirpy opens it by adding .d-flex to #search and
+  .d-block to #search-cancel; while it is open, the field takes the whole bar.
+*/
+@media (max-width: calc($lg - 1px)) {
+  .site-header #topbar:has(#search-cancel.d-block) {
+    .wordmark,
+    .mode-switch,
+    .btn-outline-site {
+      display: none !important;
+    }
+
+    .site-tools {
+      flex: 1;
+      margin-left: 0;
+    }
+
+    search {
+      flex: 1;
+      max-width: none;
+    }
+  }
+}
+
+/* The theme switch shows the icon of the mode that is in force. */
+:root[data-bs-theme='light'][data-theme-persisted]
+  .mode-switch
+  #mode-toggle
+  > i[data-theme-mode='light'],
+:root[data-bs-theme='dark'][data-theme-persisted]
+  .mode-switch
+  #mode-toggle
+  > i[data-theme-mode='dark'],
+:root:not([data-theme-persisted])
+  .mode-switch
+  #mode-toggle
+  > i[data-theme-mode='system'] {
+  display: inline-block;
+}
+
+/* On the home page the header sits on the hero's dark band. */
+#topbar-wrapper.site-header--dark {
+  background: var(--band);
+  border-bottom: 0;
+
+  #topbar {
+    border-bottom: 1px solid var(--band-line);
+  }
+
+  .wordmark,
+  .wordmark:hover {
+    color: var(--band-text);
+  }
+
+  .wordmark-sub {
+    color: var(--band-muted);
+  }
+
+  .wordmark-cursor {
+    color: var(--accent-on-band);
+  }
+
+  .site-nav a {
+    color: var(--band-muted);
+
+    &:hover {
+      color: var(--band-text);
+    }
+  }
+
+  #sidebar-trigger,
+  #search-trigger {
+    color: var(--band-text);
+  }
+
+  search {
+    border-color: var(--band-line);
+
+    i {
+      color: var(--band-muted);
+    }
+  }
+
+  #search-input {
+    color: var(--band-text);
+
+    &::placeholder {
+      color: var(--band-muted);
+    }
+  }
+
+  #search-cancel {
+    color: var(--accent-on-band);
+  }
+
+  .mode-switch #mode-toggle {
+    color: var(--band-muted);
+
+    &:hover {
+      color: var(--band-text);
+    }
+  }
+
+  .btn-outline-site {
+    color: var(--band-text);
+    border-color: var(--band-text);
+
+    &:hover {
+      background: var(--band-text);
+      color: var(--band);
+    }
+  }
+}
+
+/* --- Buttons and arrow links --- */
+
+.btn-site {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 44px;
+  padding: 0 1.4rem;
+  font-family: var(--font-serif);
+  font-size: 1.05rem;
+  color: var(--on-accent);
+  background: var(--accent);
+  border: 0;
+  border-radius: 0;
+  text-decoration: none;
+  transition: background-color 0.15s ease;
+
+  &:hover {
+    color: var(--on-accent);
+    background: var(--accent-hover);
+  }
+}
+
+.btn-outline-site {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  height: 36px;
+  padding: 0 0.95rem;
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--ink);
+  border-radius: 0;
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+
+  &:hover {
+    color: var(--paper);
+    background: var(--ink);
+  }
+}
+
+.arrow-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--ink);
+  text-decoration: none;
+  border: 0;
+
+  &:hover {
+    color: var(--ink);
+
+    .arrow-circle {
+      color: var(--paper);
+      background: var(--ink);
+    }
+  }
+}
+
+.arrow-circle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  font-size: 0.8rem;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+
+  @at-root button#{&}:hover {
+    color: var(--paper);
+    background: var(--ink);
+    border-color: var(--ink);
+  }
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* --- Back to top --- */
+
+#back-to-top {
+  right: 1.5rem;
+  bottom: 2rem;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+
+/* --- The footer --- */
+
+footer.site-footer {
+  display: block;
+  height: auto;
+  margin-top: 0;
+  padding: 3.5rem 0 2rem;
+  font-size: 0.875rem;
+  color: var(--band-muted);
+  background: var(--band);
+  border-top: 0;
+
+  .layout-post &,
+  .layout-page &,
+  .layout-archives &,
+  .layout-categories &,
+  .layout-category &,
+  .layout-tags &,
+  .layout-tag & {
+    margin-top: 5rem;
+  }
+
+  .footer-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 2rem;
+    padding-bottom: 2.5rem;
+    border-bottom: 1px solid var(--band-line);
+  }
+
+  .wordmark,
+  .wordmark:hover {
+    color: var(--band-text);
+  }
+
+  .wordmark-sub {
+    color: var(--band-muted);
+  }
+
+  .wordmark-cursor {
+    color: var(--accent-on-band);
+  }
+
+  .footer-nav {
+    display: flex;
+    gap: 3.5rem;
+
+    ul {
+      display: grid;
+      gap: 0.6rem;
+      align-content: start;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+  }
+
+  a {
+    color: var(--band-muted);
+    border: 0;
+
+    &:hover {
+      color: var(--band-text) !important;
+      border: 0 !important;
+    }
+  }
+
+  .footer-bottom {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.5rem 2rem;
+    padding-top: 1.5rem;
+    font-size: 0.78rem;
+
+    p {
+      margin: 0;
+      text-align: left;
+    }
+
+    a {
+      color: var(--band-text);
+    }
+  }
+}

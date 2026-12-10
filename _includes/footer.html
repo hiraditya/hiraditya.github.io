@@ -1,0 +1,71 @@
+<!-- The Footer: a dark band, as on the home page's hero. -->
+
+<footer aria-label="Site Info" class="site-footer">
+  <div class="site-container">
+    <div class="footer-top">
+      <a class="wordmark" href="{{ '/' | relative_url }}">
+        <span class="wordmark-name">{{ site.title | upcase }}<span class="wordmark-cursor">_</span></span>
+        {% if site.data.home.wordmark_sub %}
+          <span class="wordmark-sub">{{ site.data.home.wordmark_sub | upcase }}</span>
+        {% endif %}
+      </a>
+
+      <nav class="footer-nav" aria-label="Footer">
+        <ul>
+          {% for tab in site.tabs %}
+            {% capture tab_name %}{{ tab.url | split: '/' }}{% endcapture %}
+            <li>
+              <a href="{{ tab.url | relative_url }}">
+                {{- site.data.locales[include.lang].tabs.[tab_name] | default: tab.title -}}
+              </a>
+            </li>
+          {% endfor %}
+          <li><a href="{{ '/feed.xml' | relative_url }}">RSS</a></li>
+        </ul>
+        <ul>
+          {% for link in site.social.links %}
+            {% if link contains 'github.com' %}
+              {% assign label = 'GitHub' %}
+            {% elsif link contains 'linkedin.com' %}
+              {% assign label = 'LinkedIn' %}
+            {% elsif link contains 'x.com' or link contains 'twitter.com' %}
+              {% assign label = 'X' %}
+            {% else %}
+              {% assign label = link | split: '//' | last | split: '/' | first %}
+            {% endif %}
+            <li><a href="{{ link }}" target="_blank" rel="noopener noreferrer">{{ label }}</a></li>
+          {% endfor %}
+        </ul>
+      </nav>
+    </div>
+
+    <div class="footer-bottom">
+      <p>
+        {{- '©' }}
+        <time>{{ 'now' | date: '%Y' }}</time>
+        {{ site.social.name }}.
+        {% if site.data.locales[include.lang].copyright.brief %}
+          <span
+            data-bs-toggle="tooltip"
+            data-bs-placement="top"
+            title="{{ site.data.locales[include.lang].copyright.verbose }}"
+          >
+            {{- site.data.locales[include.lang].copyright.brief -}}
+          </span>
+        {% endif %}
+      </p>
+
+      <p>
+        {%- capture _platform -%}
+          <a href="https://jekyllrb.com" target="_blank" rel="noopener">Jekyll</a>
+        {%- endcapture -%}
+
+        {%- capture _theme -%}
+          <a href="https://github.com/cotes2020/jekyll-theme-chirpy" target="_blank" rel="noopener">Chirpy</a>
+        {%- endcapture -%}
+
+        {{ site.data.locales[include.lang].meta | replace: ':PLATFORM', _platform | replace: ':THEME', _theme }}
+      </p>
+    </div>
+  </div>
+</footer>

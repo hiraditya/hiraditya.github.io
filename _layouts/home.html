@@ -1,0 +1,208 @@
+---
+layout: default
+---
+
+{%- comment -%}
+  The landing page. It replaces Chirpy's paginated post list with bands, in
+  this order: a dark hero with the latest post, a rail of recent posts, a dark
+  band on how the posts are written, topics and follow links, and an about
+  block. The words come from _data/home.yml.
+{%- endcomment -%}
+
+{% include lang.html %}
+
+{% assign home = site.data.home %}
+{% assign posts = site.posts | where_exp: 'item', 'item.hidden != true' %}
+{% assign latest = posts.first %}
+
+<!-- Hero -->
+<section class="band band--dark hero" aria-labelledby="hero-title">
+  <div class="site-container hero-grid">
+    <div class="hero-copy">
+      <p class="eyebrow">{{ home.hero.eyebrow }}</p>
+      <h1 id="hero-title" class="display">{{ home.hero.title }}</h1>
+      <p class="lede">{{ home.hero.intro }}</p>
+      <p class="lede lede--accent">{{ home.hero.accent }}</p>
+
+      <div class="hero-actions">
+        <a class="btn-site" href="{{ latest.url | relative_url }}">Read the latest</a>
+        <a class="btn-outline-site" href="{{ '/archives/' | relative_url }}">All {{ posts.size }} posts</a>
+      </div>
+
+      <div class="hero-strip">
+        <span class="hero-strip-label">{{ home.hero.strip_label }}</span>
+        <ul>
+          {% for item in home.hero.strip %}
+            <li>{{ item }}</li>
+          {% endfor %}
+        </ul>
+      </div>
+    </div>
+
+    <a class="hero-feature" href="{{ latest.url | relative_url }}">
+      <span class="visually-hidden">Latest post: {{ latest.title }}</span>
+      {% include post-cover.html post=latest size='lg' %}
+      <span class="hero-feature-caption">
+        <span>Latest post</span>
+        <span>{% include datetime.html date=latest.date lang=lang %}</span>
+      </span>
+    </a>
+  </div>
+</section>
+
+<!-- Recent writing -->
+<section class="band section" aria-labelledby="recent-title">
+  <div class="site-container">
+    <header class="section-head">
+      <h2 id="recent-title" class="section-title">{{ home.recent.title }}</h2>
+      <p class="section-desc">{{ home.recent.description }}</p>
+    </header>
+
+    <div class="rail" id="recent-rail" tabindex="0" role="region" aria-label="{{ home.recent.title }}">
+      <ol class="rail-track">
+        {% for post in posts offset: 1 limit: home.recent.count %}
+          <li class="rail-item">
+            <a href="{{ post.url | relative_url }}" class="card-post">
+              {% include post-cover.html post=post %}
+              <h3 class="card-post-title">{{ post.title }}</h3>
+              <p class="card-post-summary">
+                {%- if post.description -%}
+                  {{ post.description | truncate: 160 }}
+                {%- else -%}
+                  {{ post.excerpt | strip_html | normalize_whitespace | truncate: 160 }}
+                {%- endif -%}
+              </p>
+              <p class="card-post-meta">{% include datetime.html date=post.date lang=lang %}</p>
+            </a>
+          </li>
+        {% endfor %}
+      </ol>
+    </div>
+
+    <div class="rail-foot">
+      <a class="arrow-link" href="{{ '/archives/' | relative_url }}">
+        See all {{ posts.size }} posts
+        <span class="arrow-circle" aria-hidden="true"><i class="fas fa-arrow-right"></i></span>
+      </a>
+      <div class="rail-buttons">
+        <button type="button" class="arrow-circle" data-rail="recent-rail" data-dir="-1" aria-label="Earlier in the list">
+          <i class="fas fa-arrow-left"></i>
+        </button>
+        <button type="button" class="arrow-circle" data-rail="recent-rail" data-dir="1" aria-label="Later in the list">
+          <i class="fas fa-arrow-right"></i>
+        </button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- How the posts are written -->
+<section class="band band--dark section" aria-labelledby="principles-title">
+  <div class="site-container principles">
+    <div class="principles-head">
+      <h2 id="principles-title" class="display display--sm">{{ home.principles.title }}</h2>
+      <p class="lede">{{ home.principles.intro }}</p>
+    </div>
+    <ul class="principles-grid">
+      {% for item in home.principles.items %}
+        <li>
+          <h3>{{ item.title }}</h3>
+          <p>{{ item.text }}</p>
+        </li>
+      {% endfor %}
+    </ul>
+  </div>
+</section>
+
+<!-- Topics and follow links -->
+{%- comment -%} Categories by post count, largest first. {%- endcomment -%}
+{% assign ranked = '' | split: '' %}
+{% for category in site.categories %}
+  {% capture entry %}{{ category[1].size | prepend: '0000' | slice: -4, 4 }}::{{ category[0] }}{% endcapture %}
+  {% assign ranked = ranked | push: entry %}
+{% endfor %}
+{% assign ranked = ranked | sort | reverse %}
+
+<section class="band section" aria-labelledby="start-title">
+  <div class="site-container">
+    <header class="section-head">
+      <h2 id="start-title" class="section-title">{{ home.start.title }}</h2>
+      <p class="section-desc">{{ home.start.description }}</p>
+    </header>
+
+    <div class="boxes">
+      <div class="box box--outline">
+        <h3 class="box-title">{{ home.topics.title }}</h3>
+        <p class="box-sub">{{ home.topics.description }}</p>
+        <ul class="box-list">
+          {% assign shown = 0 %}
+          {% for entry in ranked %}
+            {% if shown >= home.topics.limit %}{% break %}{% endif %}
+            {% assign parts = entry | split: '::' %}
+            {% assign name = parts[1] %}
+            {% if home.topics.exclude contains name %}{% continue %}{% endif %}
+            {% assign shown = shown | plus: 1 %}
+            {% assign count = parts[0] | plus: 0 %}
+            {% assign newest = site.categories[name] | first %}
+            <li>
+              <a href="{{ site.baseurl }}/categories/{{ name | slugify | url_encode }}/">
+                <span class="box-item-title">{{ name | replace: '-', ' ' }}</span>
+                <span class="box-item-text">{{ count }} posts. Newest: {{ newest.title }}</span>
+              </a>
+            </li>
+          {% endfor %}
+        </ul>
+        <a class="btn-site" href="{{ '/categories/' | relative_url }}">{{ home.topics.button }}</a>
+      </div>
+
+      <div class="box box--dark">
+        <h3 class="box-title">{{ home.follow.title }}</h3>
+        <p class="box-sub">{{ home.follow.description }}</p>
+        <ul class="box-list">
+          {% for item in home.follow.items %}
+            <li>
+              <a
+                href="{{ item.url | relative_url }}"
+                {% unless item.url contains '/feed.xml' %}
+                  target="_blank" rel="noopener noreferrer"
+                {% endunless %}
+              >
+                <span class="box-item-title">{{ item.title }}</span>
+                <span class="box-item-text">{{ item.text }}</span>
+              </a>
+            </li>
+          {% endfor %}
+        </ul>
+        <a class="btn-site" href="{{ '/feed.xml' | relative_url }}">{{ home.follow.button }}</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- About -->
+{% capture avatar_url %}{% include media-url.html src=site.avatar %}{% endcapture %}
+<section class="band section section--tight-top" aria-labelledby="about-title">
+  <div class="site-container split">
+    <div class="split-aside">
+      <h2 id="about-title" class="section-title">{{ home.about.title }}</h2>
+      <div class="byline">
+        <img src="{{ avatar_url | strip }}" alt="" width="48" height="48" loading="lazy">
+        <div>
+          <span class="byline-name">{{ site.social.name }}</span>
+          <span class="byline-role">{{ home.about.role }}</span>
+        </div>
+      </div>
+    </div>
+    <div class="split-main">
+      {% for paragraph in home.about.paragraphs %}
+        <p>{{ paragraph }}</p>
+      {% endfor %}
+      <a class="arrow-link" href="{{ '/about/' | relative_url }}">
+        {{ home.about.link_text }}
+        <span class="arrow-circle" aria-hidden="true"><i class="fas fa-arrow-right"></i></span>
+      </a>
+    </div>
+  </div>
+</section>
+
+<script src="{{ '/assets/js/home-rail.js' | relative_url }}" defer></script>

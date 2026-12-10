@@ -1,0 +1,75 @@
+<!--
+  The navigation drawer for narrow screens. Chirpy's scripts open it from
+  #sidebar-trigger in the header and close it from #mask. On wide screens it
+  is hidden, because the header shows the same links. The theme switch lives
+  in the header, so it is not repeated here.
+-->
+
+<aside aria-label="Sidebar" id="sidebar" class="d-flex flex-column">
+  <header class="drawer-head">
+    <a class="wordmark" href="{{ '/' | relative_url }}">
+      <span class="wordmark-name">{{ site.title | upcase }}<span class="wordmark-cursor">_</span></span>
+      {% if site.data.home.wordmark_sub %}
+        <span class="wordmark-sub">{{ site.data.home.wordmark_sub | upcase }}</span>
+      {% endif %}
+    </a>
+  </header>
+
+  <nav class="drawer-nav flex-grow-1" aria-label="Site">
+    <ul>
+      <li>
+        <a href="{{ '/' | relative_url }}" {% if page.layout == 'home' %}aria-current="page"{% endif %}>
+          {{- site.data.locales[include.lang].tabs.home -}}
+        </a>
+      </li>
+      {% for tab in site.tabs %}
+        {% capture tab_name %}{{ tab.url | split: '/' }}{% endcapture %}
+        <li>
+          <a href="{{ tab.url | relative_url }}" {% if tab.url == page.url %}aria-current="page"{% endif %}>
+            {{- site.data.locales[include.lang].tabs.[tab_name] | default: tab.title -}}
+          </a>
+        </li>
+      {% endfor %}
+    </ul>
+  </nav>
+
+  <div class="drawer-social d-flex flex-wrap align-items-center">
+    {% for entry in site.data.contact %}
+      {%- assign url = null -%}
+
+      {% case entry.type %}
+        {% when 'github', 'twitter' %}
+          {%- unless site[entry.type].username -%}
+            {%- continue -%}
+          {%- endunless -%}
+          {%- capture url -%}
+            https://{{ entry.type }}.com/{{ site[entry.type].username }}
+          {%- endcapture -%}
+        {% when 'email' %}
+          {%- unless site.social.email -%}
+            {%- continue -%}
+          {%- endunless -%}
+          {%- assign email = site.social.email | split: '@' -%}
+          {%- capture url -%}
+            javascript:void(location.href = 'mailto:' + ['{{ email[0] }}','{{ email[1] }}'].join('@'))
+          {%- endcapture -%}
+        {% when 'rss' %}
+          {% assign url = '/feed.xml' | relative_url %}
+        {% else %}
+          {% assign url = entry.url %}
+      {% endcase %}
+
+      {% if url %}
+        <a
+          href="{{ url }}"
+          aria-label="{{ entry.type }}"
+          {% unless entry.noblank %}
+            target="_blank" rel="noopener noreferrer"
+          {% endunless %}
+        >
+          <i class="{{ entry.icon }}"></i>
+        </a>
+      {% endif %}
+    {% endfor %}
+  </div>
+</aside>

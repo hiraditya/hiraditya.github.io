@@ -1,0 +1,144 @@
+/*
+  Colour and type tokens, in light and dark. The second half of each mixin
+  points Chirpy's own variables at these tokens, so the parts of the theme
+  that are not restyled here (code blocks, tables, search results) follow the
+  same palette.
+
+  The selectors match Chirpy's (_sass/base/_base.scss): the resolved theme is
+  in data-bs-theme, and with no attribute the system preference decides. These
+  rules come after Chirpy's, so they win at equal specificity.
+*/
+
+@mixin light {
+  --paper: #ffffff;
+  --ink: #16151a;
+  --text: #2c2b31;
+  --muted: #67646f;
+  --line: #e4e2e8;
+  --box-border: #16151a;
+
+  --band: #16151a;
+  --band-text: #f4f3f6;
+  --band-muted: #a9a6b2;
+  --band-line: #302e37;
+
+  --accent: #9333ea;
+  --accent-hover: #7e22ce;
+  --accent-text: #7e22ce;
+  --accent-soft: #f3e8ff;
+  --accent-on-band: #c084fc;
+  --on-accent: #ffffff;
+
+  --main-bg: var(--paper);
+  --main-border-color: var(--line);
+  --text-color: var(--text);
+  --text-muted-color: var(--muted);
+  --heading-color: var(--ink);
+  --label-color: var(--muted);
+  --link-color: var(--accent-text);
+  --link-underline-color: #dcc6f5;
+  --blockquote-border-color: var(--accent);
+  --blockquote-text-color: var(--muted);
+  --sidebar-bg: var(--paper);
+  --sidebar-border-color: var(--line);
+  --sidebar-muted-color: var(--muted);
+  --sidebar-active-color: var(--ink);
+  --topbar-bg: var(--paper);
+  --topbar-text-color: var(--ink);
+  --search-border-color: var(--line);
+  --search-icon-color: var(--muted);
+  --toc-highlight: var(--accent-text);
+  --card-bg: var(--paper);
+  --card-hover-bg: #f7f6f9;
+  --card-shadow: none;
+  --footnote-target-bg: var(--accent-soft);
+  --tb-odd-bg: #faf9fb;
+  --tb-border-color: var(--line);
+  --btn-border-color: var(--line);
+  --btn-backtotop-color: var(--ink);
+  --btn-backtotop-border-color: var(--line);
+  --menu-bg: var(--paper);
+  --menu-border-color: var(--line);
+}
+
+@mixin dark {
+  --paper: #121116;
+  --ink: #efedf3;
+  --text: #d5d3db;
+  --muted: #9c99a6;
+  --line: #2b2932;
+  --box-border: #4a4753;
+
+  /* A band is lighter than the page in dark mode, so the bands still read. */
+  --band: #1c1b22;
+  --band-text: #f4f3f6;
+  --band-muted: #a9a6b2;
+  --band-line: #36343e;
+
+  --accent: #9333ea;
+  --accent-hover: #a855f7;
+  --accent-text: #c99bff;
+  --accent-soft: rgb(192 132 252 / 14%);
+  --accent-on-band: #c99bff;
+  --on-accent: #ffffff;
+
+  --main-bg: var(--paper);
+  --main-border-color: var(--line);
+  --text-color: var(--text);
+  --text-muted-color: var(--muted);
+  --heading-color: var(--ink);
+  --label-color: var(--muted);
+  --link-color: var(--accent-text);
+  --link-underline-color: rgb(201 155 255 / 35%);
+  --blockquote-border-color: var(--accent);
+  --blockquote-text-color: var(--muted);
+  --sidebar-bg: var(--paper);
+  --sidebar-border-color: var(--line);
+  --sidebar-muted-color: var(--muted);
+  --sidebar-active-color: var(--ink);
+  --topbar-bg: var(--paper);
+  --topbar-text-color: var(--ink);
+  --search-border-color: var(--line);
+  --search-icon-color: var(--muted);
+  --toc-highlight: var(--accent-text);
+  --card-bg: var(--paper);
+  --card-hover-bg: #1a1920;
+  --card-shadow: none;
+  --footnote-target-bg: var(--accent-soft);
+  --tb-odd-bg: #17161c;
+  --tb-border-color: var(--line);
+  --btn-border-color: var(--line);
+  --btn-backtotop-color: var(--ink);
+  --btn-backtotop-border-color: var(--line);
+  --menu-bg: #1c1b22;
+  --menu-border-color: var(--line);
+}
+
+:root {
+  --font-sans:
+    'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Helvetica,
+    Arial, sans-serif;
+  --font-serif: 'Newsreader', Georgia, 'Times New Roman', serif;
+  --gutter: 24px;
+  --measure: 44rem;
+
+  @media (max-width: 575px) {
+    --gutter: 16px;
+  }
+}
+
+:root[data-bs-theme='light'] {
+  @include light;
+}
+
+:root[data-bs-theme='dark'] {
+  @include dark;
+}
+
+:root:not([data-bs-theme]) {
+  @include light;
+
+  @media (prefers-color-scheme: dark) {
+    @include dark;
+  }
+}

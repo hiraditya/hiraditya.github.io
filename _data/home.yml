@@ -1,0 +1,88 @@
+# Copy for the home page (_layouts/home.html) and the site header.
+# Edit the words here; the layout only arranges them.
+
+# Second line of the wordmark in the header, under the site title.
+wordmark_sub: Compilers and ML systems
+
+hero:
+  eyebrow: Compilers · ML systems · Hardware
+  title: Compilers, from the IR up.
+  intro: >-
+    I have worked on compilers since 2012: LLVM optimizations, Clang static
+    analysis, and now ML compilers like XLA and MLIR. Each post takes one
+    problem and follows it into the source code, the specs and the bug trackers.
+  accent: Each bug comes with the command that shows it, and each claim links to its source.
+  strip_label: Writing about
+  strip: [LLVM, MLIR, XLA, JAX, CUDA, Rust, vLLM]
+
+recent:
+  title: Recent writing
+  description: Long-form posts on compilers and ML systems. Each one starts from a concrete problem.
+  count: 9
+
+about:
+  title: About
+  role: Compiler engineer
+  paragraphs:
+    - >-
+      I have worked as a compiler engineer since 2012. That work has covered
+      LLVM optimizations for native code at large scale, Clang static analysis,
+      large-scale refactoring and performance analysis.
+    - >-
+      These days I work on ML compilers: XLA, JAX and MLIR. I write here to work
+      through problems in compiler technology, language design and
+      high-performance computing.
+  link_text: More about me
+
+principles:
+  title: Written to be checked.
+  intro: A post should give you enough to check it yourself.
+  items:
+    - title: Reproducers, not anecdotes
+      text: A bug in a post comes with the program and the command that shows it, run on a current release.
+    - title: Filed upstream
+      text: When a post finds a bug, the issue is filed first and linked from the text, with its status.
+    - title: Cited to the source
+      text: References point to specs, source code, papers and issue trackers, listed at the end of each post.
+    - title: Open about AI
+      text: Each post names the models that helped research and draft it, and what I checked myself.
+
+start:
+  title: Start reading
+  description: Pick a subject, or follow along as new posts come out.
+
+topics:
+  title: Topics
+  description: Posts grouped by subject.
+  limit: 5
+  button: All topics
+  # Broad parent categories that most posts carry, left out of the list.
+  exclude: [Systems]
+
+follow:
+  title: Follow along
+  description: New posts go out through RSS first.
+  button: Subscribe with RSS
+  items:
+    - title: RSS
+      text: Every post, in full, in any feed reader.
+      url: /feed.xml
+    - title: GitHub
+      text: The code behind the posts, and the issues they file.
+      url: https://github.com/hiraditya
+    - title: X
+      text: Short notes when a post goes up.
+      url: https://x.com/adityazero_
+    - title: LinkedIn
+      text: Work history and longer announcements.
+      url: https://www.linkedin.com/in/adityazero/
+
+# Cover colours for the post cards, by a post's last category. A category not
+# listed here gets one picked from its name.
+covers:
+  Compilers: 0
+  Inference: 1
+  ML-Systems: 2
+  GPU Architecture: 3
+  Security: 4
+  Theory: 5

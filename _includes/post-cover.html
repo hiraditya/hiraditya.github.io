@@ -1,0 +1,33 @@
+{%- comment -%}
+  A typographic cover for a post, used on the home page in place of a cover
+  image: the wordmark, the post's title, and a footer with its topic and
+  reading time. The colour follows the post's last category, so posts on the
+  same subject look alike.
+
+  Arguments:
+    post: the post.
+    size: 'lg' for the hero, anything else for the card rail.
+{%- endcomment -%}
+
+{%- assign _post = include.post -%}
+{%- assign _topic = _post.categories | last -%}
+{%- assign _tone = site.data.home.covers[_topic] -%}
+{%- if _tone == nil -%}
+  {%- assign _tone = _topic | size | modulo: 6 -%}
+{%- endif -%}
+
+{%- assign _words = _post.content | strip_html | number_of_words: 'auto' -%}
+{%- assign _minutes = _words | divided_by: 180 -%}
+{%- if _minutes < 1 -%}{%- assign _minutes = 1 -%}{%- endif -%}
+
+<div class="cover cover--{{ _tone }}{% if include.size == 'lg' %} cover--lg{% endif %}" aria-hidden="true">
+  <span class="cover-mark">{{ site.title | upcase }}<span class="wordmark-cursor">_</span></span>
+  <span class="cover-title">{{ _post.title }}</span>
+  {% if include.size == 'lg' and _post.description %}
+    <span class="cover-desc">{{ _post.description | truncate: 140 }}</span>
+  {% endif %}
+  <span class="cover-foot">
+    <span>{{ _topic | default: 'Post' | replace: '-', ' ' | upcase }}</span>
+    <span>{{ _minutes }} MIN READ</span>
+  </span>
+</div>
