@@ -4,29 +4,34 @@
   that are not restyled here (code blocks, tables, search results) follow the
   same palette.
 
+  The palette is "Silicon & Copper": warm limestone paper, cool petrol-slate
+  bands, and a burnished copper accent. Every text pair here meets WCAG AA
+  (4.5:1), including white on the accent.
+
   The selectors match Chirpy's (_sass/base/_base.scss): the resolved theme is
   in data-bs-theme, and with no attribute the system preference decides. These
   rules come after Chirpy's, so they win at equal specificity.
 */
 
 @mixin light {
-  --paper: #ffffff;
-  --ink: #16151a;
-  --text: #2c2b31;
-  --muted: #67646f;
-  --line: #e4e2e8;
-  --box-border: #16151a;
+  --paper: #f8f6f1;
+  --paper-sunk: #f1eee7;
+  --ink: #141d20;
+  --text: #273236;
+  --muted: #556165;
+  --line: #e0ddd5;
+  --box-border: #c9c5bc;
 
-  --band: #16151a;
-  --band-text: #f4f3f6;
-  --band-muted: #a9a6b2;
-  --band-line: #302e37;
+  --band: #121e22;
+  --band-text: #f2f1ec;
+  --band-muted: #9fb0b5;
+  --band-line: #25373d;
 
-  --accent: #9333ea;
-  --accent-hover: #7e22ce;
-  --accent-text: #7e22ce;
-  --accent-soft: #f3e8ff;
-  --accent-on-band: #c084fc;
+  --accent: #9e4a14;
+  --accent-hover: #823b0e;
+  --accent-text: #914210;
+  --accent-soft: #f3e7da;
+  --accent-on-band: #e59b5c;
   --on-accent: #ffffff;
 
   --main-bg: var(--paper);
@@ -36,7 +41,7 @@
   --heading-color: var(--ink);
   --label-color: var(--muted);
   --link-color: var(--accent-text);
-  --link-underline-color: #dcc6f5;
+  --link-underline-color: #cf976d;
   --blockquote-border-color: var(--accent);
   --blockquote-text-color: var(--muted);
   --sidebar-bg: var(--paper);
@@ -49,37 +54,42 @@
   --search-icon-color: var(--muted);
   --toc-highlight: var(--accent-text);
   --card-bg: var(--paper);
-  --card-hover-bg: #f7f6f9;
+  --card-hover-bg: var(--paper-sunk);
   --card-shadow: none;
   --footnote-target-bg: var(--accent-soft);
-  --tb-odd-bg: #faf9fb;
+  --tb-odd-bg: var(--paper-sunk);
   --tb-border-color: var(--line);
   --btn-border-color: var(--line);
   --btn-backtotop-color: var(--ink);
   --btn-backtotop-border-color: var(--line);
   --menu-bg: var(--paper);
   --menu-border-color: var(--line);
+  --highlight-bg-color: var(--paper-sunk);
+  --inline-code-bg: rgb(20 29 32 / 6%);
+  --code-header-muted-color: var(--line);
+  --kbd-bg-color: var(--paper);
 }
 
 @mixin dark {
-  --paper: #121116;
-  --ink: #efedf3;
-  --text: #d5d3db;
-  --muted: #9c99a6;
-  --line: #2b2932;
-  --box-border: #4a4753;
+  --paper: #0c1417;
+  --paper-sunk: #101a1e;
+  --ink: #f2f1ec;
+  --text: #d5d9da;
+  --muted: #94a6ac;
+  --line: #203036;
+  --box-border: #30454d;
 
   /* A band is lighter than the page in dark mode, so the bands still read. */
-  --band: #1c1b22;
-  --band-text: #f4f3f6;
-  --band-muted: #a9a6b2;
-  --band-line: #36343e;
+  --band: #152328;
+  --band-text: #f2f1ec;
+  --band-muted: #a4b5bb;
+  --band-line: #2b4047;
 
-  --accent: #9333ea;
-  --accent-hover: #a855f7;
-  --accent-text: #c99bff;
-  --accent-soft: rgb(192 132 252 / 14%);
-  --accent-on-band: #c99bff;
+  --accent: #a85018;
+  --accent-hover: #b4561b;
+  --accent-text: #e69d60;
+  --accent-soft: #2d1f17;
+  --accent-on-band: #eda86e;
   --on-accent: #ffffff;
 
   --main-bg: var(--paper);
@@ -89,7 +99,7 @@
   --heading-color: var(--ink);
   --label-color: var(--muted);
   --link-color: var(--accent-text);
-  --link-underline-color: rgb(201 155 255 / 35%);
+  --link-underline-color: #8a5a3a;
   --blockquote-border-color: var(--accent);
   --blockquote-text-color: var(--muted);
   --sidebar-bg: var(--paper);
@@ -102,16 +112,20 @@
   --search-icon-color: var(--muted);
   --toc-highlight: var(--accent-text);
   --card-bg: var(--paper);
-  --card-hover-bg: #1a1920;
+  --card-hover-bg: var(--paper-sunk);
   --card-shadow: none;
   --footnote-target-bg: var(--accent-soft);
-  --tb-odd-bg: #17161c;
+  --tb-odd-bg: var(--paper-sunk);
   --tb-border-color: var(--line);
   --btn-border-color: var(--line);
   --btn-backtotop-color: var(--ink);
   --btn-backtotop-border-color: var(--line);
-  --menu-bg: #1c1b22;
+  --menu-bg: var(--band);
   --menu-border-color: var(--line);
+  --highlight-bg-color: var(--paper-sunk);
+  --inline-code-bg: rgb(242 241 236 / 7%);
+  --code-header-muted-color: var(--line);
+  --kbd-bg-color: var(--paper-sunk);
 }
 
 :root {

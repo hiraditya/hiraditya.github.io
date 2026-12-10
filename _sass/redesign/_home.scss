@@ -212,7 +212,7 @@ main .display--sm {
   aspect-ratio: 4 / 5;
   padding: 1rem;
   overflow: hidden;
-  color: #f4f3f6;
+  color: #f2f1ec;
   background: var(--cover-bg);
   border: 1px solid rgb(255 255 255 / 8%);
   transition: transform 0.2s ease;
@@ -247,33 +247,39 @@ main .display--sm {
 }
 
 .cover--0 {
-  --cover-bg: #1b1a22;
-  --cover-glow: #9333ea;
+  /* Compilers: copper */
+  --cover-bg: #1e1915;
+  --cover-glow: #c97332;
 }
 
 .cover--1 {
-  --cover-bg: #031820;
-  --cover-glow: #0e7490;
+  /* Inference: petrol */
+  --cover-bg: #121e22;
+  --cover-glow: #2d8a99;
 }
 
 .cover--2 {
-  --cover-bg: #1c1a2e;
-  --cover-glow: #6366f1;
+  /* ML systems: verdigris */
+  --cover-bg: #14201b;
+  --cover-glow: #3b8f6a;
 }
 
 .cover--3 {
-  --cover-bg: #12301f;
-  --cover-glow: #16a34a;
+  /* GPU architecture: brass */
+  --cover-bg: #1f1c14;
+  --cover-glow: #c4972f;
 }
 
 .cover--4 {
-  --cover-bg: #2a0a0c;
-  --cover-glow: #dc2626;
+  /* Security: oxide red */
+  --cover-bg: #211616;
+  --cover-glow: #b8493d;
 }
 
 .cover--5 {
-  --cover-bg: #3a3352;
-  --cover-glow: #c4b5fd;
+  /* Theory: steel blue */
+  --cover-bg: #151c24;
+  --cover-glow: #4e7aa6;
 }
 
 .cover-mark {
