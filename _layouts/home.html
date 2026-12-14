@@ -60,7 +60,7 @@ layout: default
 
     <div class="rail" id="recent-rail" tabindex="0" role="region" aria-label="{{ home.recent.title }}">
       <ol class="rail-track">
-        {% for post in posts offset: 1 limit: home.recent.count %}
+        {% for post in posts limit: home.recent.count %}
           <li class="rail-item">
             <a href="{{ post.url | relative_url }}" class="card-post">
               {% include post-cover.html post=post %}
