@@ -76,6 +76,7 @@ flowchart TD
         L2["char* opaque byte passthrough"]
         L3["Seek-back / unbuffered POSIX fd cursors"]
         L4["Soft error returns (-1 -> default zero state)"]
+        L5["25 ms CPU cost & OS-preempted threads"]
     end
 
     subgraph REWRITE["Idiomatic Rust Rewrite ('Doing the Right Thing')"]
@@ -83,6 +84,7 @@ flowchart TD
         R2["&str UTF-8 & visible-ASCII HeaderValue types"]
         R3["8 KiB BufReader over shared kernel struct file"]
         R4["Result::Err + .unwrap() worker panic"]
+        R5["Sub-ms async burst & cooperative polling"]
     end
 
     subgraph OUTAGE["Downstream Production Failure"]
@@ -90,12 +92,14 @@ flowchart TD
         O2["HTTP 400 / poison-pilled Kafka ingestion queues"]
         O3["Truncated payloads & broken .run installers"]
         O4["Single bad config push triggers global HTTP 5xx"]
+        O5["Replica read-before-write & heartbeat timeouts"]
     end
 
     L1 --> R1 --> O1
     L2 --> R2 --> O2
     L3 --> R3 --> O3
     L4 --> R4 --> O4
+    L5 --> R5 --> O5
 ```
 
 ## Why idiomatic Rust actively fights bug parity
@@ -339,6 +343,66 @@ Inside `/usr/lib/apt/apt.systemd.daily`, Ubuntu's background security updater co
 
 Don't stub flags in an argument parser to make smoke tests turn green. Had `date -r` exited `2` with `unrecognized option`, `apt.systemd.daily` would have failed noisy in integration tests before release day. Mimicking the syntactic surface of a legacy tool without its state effect turns a loud missing feature into silent control-flow corruption.
 
+## Timing is part of the contract, in both directions
+
+Every failure above is about *what* bytes or exit codes come out of a process. Distributed systems also couple tightly to *when* those bytes come out. Drop a rewritten binary into a running service graph, shift its latency distribution in either direction, and you will break timing invariants that nobody ever wrote down in an architecture doc.
+
+Everybody expects a slower rewrite to cause timeouts. What catches senior teams by surprise is that **making a service ten times faster** blows up production just as reliably.
+
+### 1. When faster is a bug: load-bearing latency and lost backpressure
+
+Take a standard two-service order or user-provisioning pipeline. Service A commits a row to a primary database and emits a Kafka notification. Asynchronous WAL replication from the primary to its read replicas lags by `10` to `15 ms`. Service B consumes the Kafka event and queries a read replica without passing a causal LSN or GTID wait token.
+
+On paper, querying an asynchronous replica immediately after a write notification is a textbook race condition. Yet for five years in production, that bug never fired once. Why? Because the old Python or C++ implementation of Service B burned `28 ms` waking a worker, allocating JSON AST nodes, validating schemas, and opening a query cursor. Because `28 ms` beat `15 ms` almost everywhere in the latency distribution, the replica always had the WAL record applied by the time Service B asked. The old binary's CPU bloat was **load-bearing latency** masking a missing causal barrier.
+
+Rewrite Service B in zero-copy Rust. Event deserialization and dispatch drop to `350 µs`. Now `0.35 ms` lands well ahead of the `15 ms` replication lag on nearly every message. Reads against the replica return zero rows. Service B concludes the referenced order does not exist, dead-letters valid transactions (or worse, writes a negative cache entry into Redis with a five-minute TTL), and returns clean `200 OK` metrics while corrupting business state.
+
+Speedups also delete **accidental admission control**. By Little's Law (`L = λW`), a legacy C or Python ingestion tier with `64` worker threads spending `10 ms` of CPU per request has a hard physical throughput ceiling of `6,400 req/s`. Nobody ever configured a token bucket or concurrency semaphore in front of the downstream Postgres or `etcd` cluster (whose lock table saturates at `12,000 queries/s`) because the upstream tier always ran out of CPU first and buffered excess sockets in its kernel listen backlog.
+
+Swap that tier for an async Rust service burning `0.5 ms` per request across tens of thousands of lightweight Tokio tasks. CPU utilization on the ingestion nodes drops by 80%, and the team celebrates. Twenty minutes later, a brief network blip clears and the Rust tier drains its backlog at `50,000 queries/s` straight into Postgres. Row-lock contention spikes query latency past client timeouts, clients retry immediately, and the amplified retry load pins the database at 100% CPU long after external traffic returns to normal. That is the exact trigger-and-amplification loop behind **metastable failures** in distributed systems.[^11] The legacy binary's inefficiency was functioning as an undocumented damper keeping the downstream database out of its collapse regime.
+
+### 2. When a "faster" rewrite makes production slower: Nagle stalls and cooperative starvation
+
+Timing surprises run the other direction too. A Rust port can win every in-memory Criterion microbenchmark by 5x and still degrade live RPC throughput or blow up p999 tail latency once real sockets and mixed workloads hit it.
+
+The classic wire-level trap is splitting one buffered C `write(2)` into two unbuffered Rust writes. Legacy C network daemons usually format an RPC header and small body into a stack scratch buffer (`char pkt[1024]`) and flush it in one `write(fd, pkt, 58)` syscall. In a zero-copy Rust port, engineers often avoid that intermediate buffer copy by writing the header slice and payload slice separately onto a raw `std::net::TcpStream` or `tokio::net::TcpStream`:
+
+```rust
+// 1. Two separate write_all calls on an unbuffered socket: [42 bytes, 16 bytes].
+stream.write_all(b"POST /rpc HTTP/1.1\r\nContent-Length: 16\r\n\r\n")?;
+stream.write_all(b"{\"shard_id\":104}")?;
+```
+
+In both `std::net::TcpStream` and `tokio::net::TcpStream`, **`TCP_NODELAY` defaults to `false`**.[^12] On a cross-host socket, the 42-byte header leaves the NIC immediately. Because unacknowledged bytes are now in flight and the 16-byte body is smaller than one TCP MSS, **Nagle's algorithm** holds the second `write` inside the sender's kernel waiting for an ACK. Across the wire, the peer's kernel runs **TCP Delayed ACK** (`TCP_ATO_MIN = 40 ms` on Linux, up to `100 ms` on BSDs), holding off sending a bare ACK in hopes that the receiving application will write a reply soon so the ACK can piggyback. Meanwhile, the receiving application is blocked in `read()` waiting for those 16 body bytes before it can compute a reply.
+
+Neither side moves until the receiver's 40 ms kernel Delayed-ACK timer expires. Single-connection throughput collapses from `3,000 req/s` to `25 req/s`, and `localhost` benchmarks routinely miss it because loopback interfaces use a `16` to `64 KiB` MTU and distinct quick-ACK heuristics. Wrapping the socket in `BufWriter` (coalescing `[42, 16]` back into a single `[58]`-byte `write` syscall), using `write_vectored` (`writev`), or calling `stream.set_nodelay(true)` eliminates the stall immediately.
+
+The subtler tail-latency regression comes from trading **OS-preempted threads** for **cooperative `async` scheduling**, a structural visibility split close to the one I analyzed for inference engines in [Two Schedulers, One SLO]({% post_url 2026-08-20-two-schedulers-one-slo %}).
+
+In a threaded C service, the OS kernel preempts a CPU-bound thread on timer ticks so lightweight health checks and consensus heartbeats on sibling threads still run inside a few milliseconds. Rust `async` futures are cooperative: a task yields control of its worker OS thread **only when it reaches an `.await` point**.[^13] Unlike Go 1.14's signal-based `SIGURG` preemption, Tokio cannot preempt a running `poll()` call. Drop one synchronous `30 ms` burst inside an `async fn` (decompressing a `zstd` frame inline, parsing a multi-megabyte `serde_json` blob, or contending on a `std::sync::Mutex`), and that worker thread goes deaf until the synchronous call returns.
+
+You can measure how sharply cooperative head-of-line blocking distorts tail latency in sixty lines of dependency-free Rust on `rustc 1.95.0`:
+
+```rust
+// 1. OS-preempted model: 32 concurrent 30 ms CPU spinners + 40 lightweight heartbeat probes.
+// 2. Cooperative async model: 4 worker threads polling a shared run queue where just
+//    4 non-yielding 30 ms futures land ahead of 40 lightweight heartbeat futures.
+for _ in 0..4 {
+    q.push_back(Box::pin(async move {
+        spin_cpu(30); // Synchronous zstd / JSON work with zero .await yield points.
+    }));
+}
+```
+
+Compile with `rustc --edition=2024 -O` on an Apple Silicon Mac and compare the 40 heartbeat completion times across both schedulers:
+
+```text
+OS-preempted threads (32x30ms spinners + 40 heartbeats):        p50=7.99ms,  p99=8.06ms
+4-worker cooperative async (4x30ms non-yielding + 40 heartbeats): p50=30.01ms, p99=30.01ms
+```
+
+Under **eight times heavier CPU load** (`32` concurrent `30 ms` spinners), OS preemption still delivers every heartbeat inside `8.1 ms`. On a 4-worker cooperative executor, **four** synchronous `30 ms` payloads pin all four worker threads at once, stalling every queued heartbeat past `30 ms` while the rest of the machine's cores sit idle. If an upstream Envoy mesh enforces a `15 ms` health-check timeout, or an embedded Raft / ZooKeeper session relies on `< 20 ms` lease heartbeats, a rewrite that cut average CPU utilization in half starts triggering pod restarts and leader-election storms whenever four large requests arrive together. Any synchronous CPU or blocking syscall work inside an async rewrite has to move off the reactor onto `spawn_blocking` or a dedicated `rayon` pool.[^13]
+
 ## Is a rewrite actually a good engineering bet?
 
 Most rewrites celebrated on social media should never have been started.
@@ -347,7 +411,7 @@ That is not nostalgia for C. I have spent the past fourteen years watching C and
 
 The mistake is treating memory safety as the whole reliability equation while pricing behavioral compatibility at zero.
 
-In November 2026, after AI coding agents began producing whole-repository Rust translations of `curl` such as `urlx` (translating roughly 185,000 lines of C into 340,000 lines of Rust in three weeks), Daniel Stenberg published the actual vulnerability breakdown for `curl`.[^11] Out of 81 confirmed security vulnerabilities in `curl` up to November 2026, roughly 14 (17.3%) would likely have been prevented by Rust. The remaining 67 were logic flaws, credential-leak edge cases, redirect and state-machine bugs, and protocol mismatches. A rewrite either preserves those bugs or introduces fresh ones. Meanwhile, during the three weeks it took to generate a static Rust fork, upstream `curl` merged over 300 commits and more than 200 bug fixes.
+In November 2026, after AI coding agents began producing whole-repository Rust translations of `curl` such as `urlx` (translating roughly 185,000 lines of C into 340,000 lines of Rust in three weeks), Daniel Stenberg published the actual vulnerability breakdown for `curl`.[^14] Out of 81 confirmed security vulnerabilities in `curl` up to November 2026, roughly 14 (17.3%) would likely have been prevented by Rust. The remaining 67 were logic flaws, credential-leak edge cases, redirect and state-machine bugs, and protocol mismatches. A rewrite either preserves those bugs or introduces fresh ones. Meanwhile, during the three weeks it took to generate a static Rust fork, upstream `curl` merged over 300 commits and more than 200 bug fixes.
 
 A wholesale rewrite trades a **known, bounded defect surface** for an **unbounded parity surface** while freezing feature velocity against a moving target. Whether that trade makes engineering sense depends almost entirely on the shape of the boundary around the code:
 
@@ -408,11 +472,11 @@ The ugly name `fnv1a_sysv_signed_char_compat` is deliberate. Name every replicat
 
 ### 2. Retire load-bearing bugs with versioned dual-semantics, not flag days
 
-Once the Rust binary is serving 100% of production traffic at bit-exact bug parity, verified first by shadow-mirroring live requests and diffing status codes, headers, shard IDs, and degraded error fallbacks, you can finally decide which legacy bugs are worth retiring.
+Once the Rust binary is serving 100% of production traffic at bit-exact bug parity, verified first by shadow-mirroring live requests, diffing status codes, headers, shard IDs, and error fallbacks, and capping outbound concurrency with explicit semaphores matched to the legacy service's throughput ceiling, you can finally decide which legacy bugs are worth retiring.
 
-The GNU C Library learned how to retire a load-bearing bug the hard way in 2010 (`glibc 2.13` / `2.14`, Red Hat Bugzilla #638477).[^12] Under ISO C, passing overlapping buffers to `memcpy` is undefined behavior. Callers are supposed to use `memmove`. For decades, x86 `memcpy` copied upwards from low addresses to high addresses, accidentally behaving like `memmove` whenever `dst < src`. When `glibc` added an SSSE3 `memcpy` routine that copied *backwards* for pipeline throughput on newer Intel cores, Adobe Flash audio corrupted across Fedora 14 desktops and dozens of closed-source binaries broke.
+The GNU C Library learned how to retire a load-bearing bug the hard way in 2010 (`glibc 2.13` / `2.14`, Red Hat Bugzilla #638477).[^15] Under ISO C, passing overlapping buffers to `memcpy` is undefined behavior. Callers are supposed to use `memmove`. For decades, x86 `memcpy` copied upwards from low addresses to high addresses, accidentally behaving like `memmove` whenever `dst < src`. When `glibc` added an SSSE3 `memcpy` routine that copied *backwards* for pipeline throughput on newer Intel cores, Adobe Flash audio corrupted across Fedora 14 desktops and dozens of closed-source binaries broke.
 
-When `glibc` maintainers initially pointed at the ISO C standard and blamed broken applications, Linus Torvalds tore the excuse apart on the bug tracker: users do not care what the C standard permits when an OS update corrupts working software.[^12]
+When `glibc` maintainers initially pointed at the ISO C standard and blamed broken applications, Linus Torvalds tore the excuse apart on the bug tracker: users do not care what the C standard permits when an OS update corrupts working software.[^15]
 
 `glibc`'s eventual technical fix is the exact blueprint for retiring any load-bearing bug without an outage: **versioned dual-semantics at the linker boundary**, the same mechanism I examined from the language side in [Visibility Is a Versioning Decision]({% post_url 2026-10-16-visibility-is-a-versioning-decision %}). Using ELF symbol versioning inside `libc.so.6`, `glibc 2.14` exported *two* implementations of `memcpy` simultaneously:
 
@@ -447,9 +511,15 @@ Rewriting C into Rust buys real guarantees against memory corruption. What `rust
 
 [^10]: **Ubuntu Launchpad Bugs `LP #2127970` and `LP #2129660` (`rust-coreutils` `date -r` / `unattended-upgrades` regression in Ubuntu 25.10).** Details how `uutils` `date` accepted `-r` without reading the reference file's modification timestamp, returning current wall-clock time so `apt.systemd.daily` computed zero elapsed seconds and silently halted automatic security updates. ([bugs.launchpad.net/ubuntu/+source/rust-coreutils/+bug/2127970](https://bugs.launchpad.net/ubuntu/+source/rust-coreutils/+bug/2127970), [bugs.launchpad.net/ubuntu/+source/unattended-upgrades/+bug/2129660](https://bugs.launchpad.net/ubuntu/+source/unattended-upgrades/+bug/2129660))
 
-[^11]: **Daniel Stenberg, *"Actual curl rewrites in rust,"* November 17, 2026.** Evaluates agent-generated Rust translations of `curl` (`urlx`), noting that only ~14 of 81 confirmed `curl` vulnerabilities (17.3%) would have been avoided by a memory-safe language while static rewrites immediately fell over 300 commits and 200+ bug fixes behind upstream maintenance. ([daniel.haxx.se/blog/2026/11/17/actual-curl-rewrites-in-rust/](https://daniel.haxx.se/blog/2026/11/17/actual-curl-rewrites-in-rust/))
+[^11]: **Nathan Bronson, Abutalib Aghayev, Aleksey Charapko, and Timothy Zhu, *"Metastable Failures in Distributed Systems,"* Workshop on Hot Topics in Operating Systems (HotOS XVIII), ACM, 2021; Lexiang Huang et al., *"Metastable Failures in the Wild,"* USENIX OSDI, 2022.** Formalizes how removing upstream bottlenecks or crossing capacity thresholds triggers work-amplification and retry feedback loops that hold a distributed cluster in permanent overload even after the trigger subsides. ([HotOS 2021 PDF](https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf), [USENIX OSDI 2022](https://www.usenix.org/conference/osdi22/presentation/huang-lexiang))
 
-[^12]: **Red Hat Bugzilla Bug `#638477` (*"strange sound on mp3 flash website"* — `glibc` backwards SSSE3 `memcpy` and Linus Torvalds commentary, 2010–2011).** Tracks user-space breakage after `glibc` introduced backwards-copying SSSE3 `memcpy`, Torvalds's critique of breaking working binaries over ISO C undefined-behavior technicalities, and `glibc 2.14`'s resolution via ELF symbol versioning (`memcpy@GLIBC_2.2.5` aliased to `memmove` alongside `memcpy@@GLIBC_2.14`). ([bugzilla.redhat.com/show_bug.cgi?id=638477](https://bugzilla.redhat.com/show_bug.cgi?id=638477))
+[^12]: **IETF RFC 9293 (*Transmission Control Protocol (TCP)*) §3.7.4 (*Nagle Algorithm*) & §4.2.3.2 (*When to Send an ACK Segment*); Rust Standard Library `std::net::TcpStream::set_nodelay`.** Documents the interaction between sub-MSS `write` buffering under Nagle's algorithm and receiver Delayed-ACK timers (`40 ms` `TCP_ATO_MIN` on Linux), alongside `TcpStream`'s default `TCP_NODELAY = false` socket state. ([rfc-editor.org/rfc/rfc9293](https://www.rfc-editor.org/rfc/rfc9293), [doc.rust-lang.org — `TcpStream::set_nodelay`](https://doc.rust-lang.org/std/net/struct.TcpStream.html#method.set_nodelay))
+
+[^13]: **Alice Ryhl, *"Async: What is blocking?"* (`ryhl.io`, December 2020).** Explains cooperative task scheduling in Tokio, why synchronous CPU bursts or blocking syscalls without `.await` yield points pin executor worker OS threads and spike tail latency across unrelated tasks, and when to offload onto `tokio::task::spawn_blocking` or `rayon`. ([ryhl.io/blog/async-what-is-blocking/](https://ryhl.io/blog/async-what-is-blocking/))
+
+[^14]: **Daniel Stenberg, *"Actual curl rewrites in rust,"* November 17, 2026.** Evaluates agent-generated Rust translations of `curl` (`urlx`), noting that only ~14 of 81 confirmed `curl` vulnerabilities (17.3%) would have been avoided by a memory-safe language while static rewrites immediately fell over 300 commits and 200+ bug fixes behind upstream maintenance. ([daniel.haxx.se/blog/2026/11/17/actual-curl-rewrites-in-rust/](https://daniel.haxx.se/blog/2026/11/17/actual-curl-rewrites-in-rust/))
+
+[^15]: **Red Hat Bugzilla Bug `#638477` (*"strange sound on mp3 flash website"* — `glibc` backwards SSSE3 `memcpy` and Linus Torvalds commentary, 2010–2011).** Tracks user-space breakage after `glibc` introduced backwards-copying SSSE3 `memcpy`, Torvalds's critique of breaking working binaries over ISO C undefined-behavior technicalities, and `glibc 2.14`'s resolution via ELF symbol versioning (`memcpy@GLIBC_2.2.5` aliased to `memmove` alongside `memcpy@@GLIBC_2.14`). ([bugzilla.redhat.com/show_bug.cgi?id=638477](https://bugzilla.redhat.com/show_bug.cgi?id=638477))
 
 ---
 
