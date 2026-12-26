@@ -41,20 +41,20 @@ _add4_c:
     ret
 ```
 
-Now write the exact same five lines in Rust and compile with `rustc 1.95.0 -C opt-level=3 --emit=asm` on the same Apple M4:
+Now write the same operation in Vx and compile with `vxc 0.0.7 -O3 -c` on the same Apple M4:
 
-```rust
-pub fn add4_rs(out: &mut [f32; 4], a: &[f32; 4], b: &[f32; 4]) {
-    for i in 0..4 {
-        out[i] = a[i] + b[i];
-    }
+```vx
+// 1. `<4 x f32>` keeps the four-lane width in the type without decaying to a pointer.
+// 2. `&mut` / `&` encode borrow-checked disjointness at the function boundary.
+pub fn add4_vx(out: &mut <4 x f32>, a: &<4 x f32>, b: &<4 x f32>) -> void {
+    *out = *a + *b;
 }
 ```
 
 You get five instructions:
 
 ```assembly
-_add4_rs:
+_add4_vx:
     ldr     q0, [x1]                    ; 1. Load all four floats of a in one 128-bit NEON load.
     ldr     q1, [x2]                    ; 2. Load all four floats of b.
     fadd.4s v0, v0, v1                  ; 3. Add all four lanes in one instruction.
@@ -62,9 +62,9 @@ _add4_rs:
     ret
 ```
 
-Call both functions 50 million times in a separate translation unit on this Apple M4. The C version takes **46.98 ms**. Safe Rust takes **33.72 ms** (1.39x faster), with less than a third of the instructions, zero `unsafe`, zero intrinsics, and zero compiler pragmas.
+Call both functions 50 million times in a separate translation unit on this Apple M4 (median of five runs). The C version takes **46.96 ms**. Vx takes **33.76 ms** (1.39x faster), with less than a third of the instructions, zero `unsafe`, zero target-specific intrinsics, and zero compiler pragmas.
 
-Clang did not miss an obvious optimization in `add4_c`. It obeyed ISO C. Under C23 §6.7.6.3, a parameter declared as `float out[4]` is adjusted to `float *out`, throwing away both the size and any disjointness contract.[^1] If the caller passed `add4_c(buf + 1, buf, other)`, storing `out[0]` modifies `a[1]` before iteration 1 reads it. Loading all four floats of `a` up front with `ldr q0, [x1]` would miscompile a legal C call. LLVM's SLP vectorizer had no choice but to serialize every lane. Rust's `&mut [f32; 4]` proves at compile time that `out` overlaps neither `a` nor `b`, lowers to `noalias` and `dereferenceable(16)` in LLVM IR, and unlocks the single NEON `fadd.4s` instruction without a word of manual annotation.
+Clang did not miss an obvious optimization in `add4_c`. It obeyed ISO C. Under C23 §6.7.6.3, a parameter declared as `float out[4]` is adjusted to `float *out`, throwing away both the size and any disjointness contract.[^1] If the caller passed `add4_c(buf + 1, buf, other)`, storing `out[0]` modifies `a[1]` before iteration 1 reads it. Loading all four floats of `a` up front with `ldr q0, [x1]` would miscompile a legal C call. LLVM's SLP vectorizer had no choice but to serialize every lane. In `add4_vx`, the type carries both facts down to MLIR and LLVM IR: `<4 x f32>` lowers to a portable `vector<4xf32>`, while the borrow checker attaches `llvm.noalias` to `out` and `llvm.noalias, llvm.readonly` to `a` and `b`. (Write the same four-element loop in Rust over `&mut [f32; 4]` and `rustc 1.95.0 -C opt-level=3` emits the exact same five instructions.)
 
 There is a stubborn misunderstanding in systems programming that if you want fast code, you have to drop down to C. The opposite is closer to the truth. C is not a high-level language, its type system is weak, and its machine model was built for a 1970s PDP-11 that no longer exists. Where C looks fast in production, it is usually hiding under handwritten assembly, architecture-specific intrinsics, or forty years of compiler crutches bolted onto GCC and LLVM to guess back facts the source language threw away. Literally every modern systems programming language with stronger static guarantees can perform better than C.
 
@@ -230,7 +230,6 @@ Timed across three runs (median reported) on Apple M4:
 | --- | ---: | ---: | ---: |
 | `xor_slice` (1 MiB x 500 iters) | **137.37 ms** (1 B/iter + 2 reloads) | **6.71 ms** (64 B/iter NEON) | **20.5x slower** |
 | `scale_slice` (128K `size_t` x 1,000 iters) | **32.22 ms** (scalar + `len` reload) | **14.53 ms** (4x unrolled, 0 reloads) | **2.22x slower** |
-| `add4` (50M calls, 4-float add) | **46.98 ms** (17 scalar insns) | **33.72 ms** (5 NEON insns) | **1.39x slower** |
 
 Sure, an experienced C programmer knows the ritual to fix `xor_slice_c`: hoist `uint8_t *p = s->data; size_t n = s->len;` into local variables before the loop. Every C performance guide is full of rituals like that. Those rituals exist because C's types force programmers to manually hand-feed the optimizer facts that a real slice type encodes automatically.
 
@@ -410,8 +409,8 @@ The reason modern systems languages can beat C is structural, not accidental. Co
 Four categories of static guarantees decide most of the performance gap between C and modern systems languages:
 
 1. **Disjointness and mutability in the type.** When unique mutable references (`&mut T`, `&mut Tensor`, Fortran dummy arguments) forbid aliasing by construction, the compiler emits `noalias` unconditionally. That single invariant deletes `O(w^2 + w * r)` runtime overlap checks, eliminates 12-register prologue spills, drops minimum vectorization trip counts back to the hardware SIMD width, and stops inner loops from reloading struct headers on every iteration. And unlike `restrict`, the type checker rejects violations at compile time instead of turning them into silent miscompilations.
-2. **Lengths and bounds attached to data.** A slice `&[T]` or fixed array `&[T; N]` carries its extent across every function boundary. Array-to-pointer decay disappears. SLP vectorizers see contiguous 16-byte or 32-byte loads immediately (`add4_rs`), counted loops stay countable, and string operations stop scanning for sentinel null bytes that block wide SIMD loads at 4 KiB page edges.
-3. **First-class portable vectors and data layouts.** Modern CPUs have 128-bit NEON, 256-bit AVX2, and 512-bit AVX-512 registers. C has no standard portable vector type, so performance-critical C forks into `#ifdef __AVX512F__` / `#ifdef __ARM_NEON` intrinsic islands that freeze code to one ISA and fight the compiler's register allocator. Putting `<N x T>` vectors, alignment, and explicit memory spaces (host DRAM, GPU shared memory, accelerator HBM) into the language lets one typed source program lower cleanly across architectures.
+2. **Lengths and bounds attached to data.** A slice `&[T]`, fixed array `&[T; N]`, or shaped tensor carries its extent across every function boundary. Array-to-pointer decay disappears. Vectorizers see contiguous 16-byte or 32-byte loads immediately, counted loops stay countable, and string operations stop scanning for sentinel null bytes that block wide SIMD loads at 4 KiB page edges.
+3. **First-class portable vectors and data layouts.** Modern CPUs have 128-bit NEON, 256-bit AVX2, and 512-bit AVX-512 registers. C has no standard portable vector type, so performance-critical C forks into `#ifdef __AVX512F__` / `#ifdef __ARM_NEON` intrinsic islands that freeze code to one ISA and fight the compiler's register allocator. Putting `<N x T>` vectors (`add4_vx`), alignment, and explicit memory spaces (host DRAM, GPU shared memory, accelerator HBM) into the language lets one typed source program lower cleanly across architectures.
 4. **Checked value and range invariants instead of UB traps.** When range constraints, non-nullness, and algebraic properties live in types and structured loop constructs rather than unchecked assumptions (`[[assume]]`, signed-overflow UB), compilers get the strength reductions (`fasta`'s two-multiply modulo) and dead-branch eliminations without turning defensive checks into security holes.
 
 C still dominates large stretches of systems infrastructure, and it is not vanishing tomorrow. Operating system kernels, POSIX interfaces, and foreign-function boundaries speak the C ABI. Rewriting deployed C infrastructure carries real operational and bug-parity costs ([A Rewrite Without Bug Parity Is an Outage]({% post_url 2026-12-13-a-rewrite-without-bug-parity-is-an-outage %})).
@@ -466,4 +465,4 @@ Just stop mistaking ABI inertia for a performance advantage. Better typing guara
 
 ---
 
-*Disclaimer: Researched and drafted with AI assistance (Gemini Neon). Direction, technical judgment, and final edits are mine; every claim is traceable to the sources cited above. All local C, Rust, and AArch64 assembly benchmarks were compiled and measured on macOS arm64 (Apple M4) using Homebrew Clang/LLVM 22.1.4 and `rustc` 1.95.0. Vx is my own project, so discount the SpeedTest paragraphs accordingly.*
+*Disclaimer: Researched and drafted with AI assistance (Gemini Neon). Direction, technical judgment, and final edits are mine; every claim is traceable to the sources cited above. All local C, Vx, Rust, and AArch64 assembly benchmarks were compiled and measured on macOS arm64 (Apple M4) using Homebrew Clang/LLVM 22.1.4, `vxc` 0.0.7, and `rustc` 1.95.0. Vx is my own project, so discount the Vx and SpeedTest paragraphs accordingly.*
