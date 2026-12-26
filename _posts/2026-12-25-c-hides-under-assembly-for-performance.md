@@ -222,14 +222,34 @@ LBB1_2:
 
 Because `s->data` has type `size_t *` and `s->len` has type `size_t`, Type-Based Alias Analysis says `s->data[i] *= k` might overwrite `s->len` mid-loop. ScalarEvolution cannot compute a trip count, so the loop becomes "uncountable" and stays 100% scalar.
 
-Now compile the exact same two loops in safe Rust (`&mut [u8]` and `&mut [usize]`) with `rustc 1.95.0 -C opt-level=3` on the exact same LLVM backend. Because a Rust slice passes `(ptr, len)` by value with an exclusive `noalias` pointer, `xor_slice_rs` unrolls into **64 bytes per iteration** (`ldp q1, q2`, `ldp q3, q4`, four 16-byte NEON `eor.16b` instructions), and `scale_slice_rs` unrolls 4x with `ldp`/`stp` and zero reloads of `len`.
+Now write the exact same two loops in Vx over `SliceMut` (`core::slice`) and compile with `vxc 0.0.7 -O3 -c` on the same LLVM 22 backend:
 
-Timed across three runs (median reported) on Apple M4:
+```vx
+import core::slice;
 
-| Benchmark (Apple M4, LLVM 22 backend) | Idiomatic C (`clang 22.1.4 -O3`) | Safe Rust (`rustc 1.95.0 -O`) | C / Rust ratio |
+pub fn xor_slice_vx(s: &mut SliceMut<u8>, mask: u8) -> void {
+    let n = s.len();
+    for i in 0..n {
+        s[i] = s[i] ^ mask;
+    }
+}
+
+pub fn scale_slice_vx(s: &mut SliceMut<u64>, k: u64) -> void {
+    let n = s.len();
+    for i in 0..n {
+        s[i] = s[i] * k;
+    }
+}
+```
+
+Because `&mut SliceMut<T>` hands LLVM an exclusive `llvm.noalias` slice header and the `0..n` loop proves every index in bounds, `vxc` loads `ptr` and `len` once before the loop, unrolls `xor_slice_vx` into **64 bytes per iteration** (`ldp q1, q2`, `ldp q3, q4`, four 16-byte NEON `eor.16b` instructions), and unrolls `scale_slice_vx` 4x with `ldp`/`stp` and zero reloads of `len`. (Safe Rust over `&mut [u8]` and `&mut [usize]` on `rustc 1.95.0 -C opt-level=3` emits the same 64 B/iter NEON and 4x unrolled loops.)
+
+Timed across five runs (median reported) on Apple M4:
+
+| Benchmark (Apple M4, LLVM 22 backend) | Idiomatic C (`clang 22.1.4 -O3`) | Vx (`vxc 0.0.7 -O3`) | C / Vx ratio |
 | --- | ---: | ---: | ---: |
-| `xor_slice` (1 MiB x 500 iters) | **137.37 ms** (1 B/iter + 2 reloads) | **6.71 ms** (64 B/iter NEON) | **20.5x slower** |
-| `scale_slice` (128K `size_t` x 1,000 iters) | **32.22 ms** (scalar + `len` reload) | **14.53 ms** (4x unrolled, 0 reloads) | **2.22x slower** |
+| `xor_slice` (1 MiB x 500 iters) | **138.75 ms** (1 B/iter + 2 reloads) | **6.72 ms** (64 B/iter NEON) | **20.6x slower** |
+| `scale_slice` (128K `size_t`/`u64` x 1,000 iters) | **32.17 ms** (scalar + `len` reload) | **14.53 ms** (4x unrolled, 0 reloads) | **2.21x slower** |
 
 Sure, an experienced C programmer knows the ritual to fix `xor_slice_c`: hoist `uint8_t *p = s->data; size_t n = s->len;` into local variables before the loop. Every C performance guide is full of rituals like that. Those rituals exist because C's types force programmers to manually hand-feed the optimizer facts that a real slice type encodes automatically.
 
@@ -284,7 +304,7 @@ LBB2_6:
     b.ne    LBB2_6
 ```
 
-In `apply_gain_rs(gain: &f32, samples: &mut [f32])`, `&f32` and `&mut [f32]` cannot alias by construction. `rustc` emits `ldr s0, [x0]` once at instruction three, skips the overlap guard entirely, and never reloads `*gain` even in the scalar tail.
+In Vx's `apply_gain_vx(gain: &f32, samples: &mut SliceMut<f32>)`, `&f32` carries `llvm.noalias, llvm.readonly` and `&mut SliceMut<f32>` carries `llvm.noalias`. `vxc 0.0.7 -O3` emits `ldr s0, [x0]` once at instruction five, skips the overlap guard entirely, vectorizes to 16 floats per iteration (`fmul.4s`), and never reloads `*gain` even in the scalar tail. (`rustc` emits the same single-load hoist over `&f32` and `&mut [f32]`.)
 
 That single-pointer overlap check looks cheap in a toy two-argument function. Now watch what happens in realistic numerical, signal-processing, or ML code where a loop reads four arrays and writes four arrays.
 
@@ -340,7 +360,7 @@ Compare the binary footprint and measured runtime (median of three runs on Apple
 | `n = 64` (5M calls) | **72.36 ms** | 51.01 ms | **50.84 ms** | **1.42x slower** |
 | `n = 256` (1M calls) | **43.02 ms** | 41.21 ms | **41.36 ms** | **1.04x slower** |
 
-Safe Rust compiles to the **exact same 65 instructions (260 bytes)** as hand-annotated `restrict` C, with zero runtime alias checks and zero undefined-behavior traps. Plain C expands to 187 instructions, burns 128 bytes of stack and 12 register spills on every call, refuses to vectorize altogether below `n = 32` (running **3.89x slower** at `n = 28`), and still runs **1.42x slower** at `n = 64` even when it enters the vector loop because the 22-branch prologue eats the win.
+Safe Rust compiles to the **exact same 65 instructions (260 bytes)** as hand-annotated `restrict` C, with zero runtime alias checks and zero undefined-behavior traps. Plain C expands to 187 instructions, burns 128 bytes of stack and 12 register spills on every call, refuses to vectorize altogether below `n = 32` (running **3.89x slower** at `n = 28`), and still runs **1.42x slower** at `n = 64` even when it enters the vector loop because the 22-branch prologue eats the win. (I kept Rust rather than Vx for this eight-buffer table on purpose: in `vxc 0.0.7`, `SliceMut<f32>` is still a library struct wrapping a raw `*mut f32` field, and host-side `memref` lowering in MLIR currently drops `llvm.noalias` when unpacking a five-argument descriptor, a pass gap `VxLowering.cpp` already patches for GPU kernels, and a neat reminder that type-level guarantees only pay off when every lowering step carries them all the way to LLVM IR.)
 
 Push past a few more buffers and the runtime-check crutch breaks completely. Inside LLVM's `LoopAccessAnalysis`, runtime disambiguation is gated by hard caps (`-runtime-memory-check-threshold`, defaulting to 8 for general loop passes, and `-vectorize-memory-check-threshold`, defaulting to 128 for the loop vectorizer).[^19] Write a stencil with 12 output arrays and 6 input arrays (`12 * 11 / 2 + 12 * 6 = 138` pairs) and compile with Clang 22.1.4 `-O3 -Rpass-analysis=loop-vectorize`. LLVM gives up and prints this verbatim plea:
 
