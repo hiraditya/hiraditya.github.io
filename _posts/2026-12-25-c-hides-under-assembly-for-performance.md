@@ -93,7 +93,23 @@ In dense linear algebra, Kazushige Goto and Robert van de Geijn's 2008 GotoBLAS 
 
 In cryptography, OpenSSL does not trust C compilers for either throughput or constant-time execution. Under `crypto/*/asm/`, it ships `perlasm`: Perl scripts that emit raw platform assembly (GAS, NASM, MASM) for AES-GCM, SHA-256, ChaCha20, and elliptic-curve field arithmetic.[^11] Putting those loops in C risks both slower vector utilization and compilers turning branchless bitmasks back into secret-dependent branches ([A Language Spec Has No Threat Model]({% post_url 2026-12-02-a-language-spec-has-no-threat-model %})).
 
-C even hides under assembly when the programmer never typed a single intrinsic or linked a single `.S` file. Compile this five-line zero-fill loop with Clang 22.1.4 at `-O2`:
+```mermaid
+flowchart TD
+    C["'Fast C' Codebase or Benchmark"]
+    C --> P1["Handwritten .S / .asm / perlasm<br/>glibc, FFmpeg, dav1d, OpenBLAS, OpenSSL, GMP"]
+    C --> P2["ISA Intrinsics + Non-Standard Extensions<br/>x86intrin.h, __builtin_expect, aligned attributes, OpenMP"]
+    C --> P3["Compiler idiom recognition<br/>C loop deleted -> call into libc assembly"]
+    C --> P4["Actual Portable ISO C Hot Loop"]
+    P4 --> H1["Aliasing blindness -> 12 saved regs & 22 runtime checks"]
+    P4 --> H2["Weak types & char* rules -> struct reloads & scalar loops"]
+    P4 --> H3["Array decay -> lengths lost at every call"]
+```
+
+When a language gets credit for speed on benchmarks that run inside GMP's assembly, FFmpeg's `.asm` files, and `<x86intrin.h>` register scripts, we are not measuring C. We are measuring assembly with a C calling convention taped to the front.
+
+### The compiler bends over backwards for a better memset
+
+C even hides under assembly when the programmer never typed an intrinsic or linked a `.S` file. Here the compiler does the hiding. Compile this five-line zero-fill loop with Clang 22.1.4 at `-O2`:
 
 ```c
 #include <stddef.h>
@@ -116,21 +132,13 @@ LBB0_2:
     ret
 ```
 
-LLVM's `LoopIdiomRecognize` pass pattern-matched the C loop, threw it away, replaced it with `@llvm.memset`, and lowered that to a tail call into `_bzero` inside Apple's `libsystem_platform.dylib`.[^12] That `_bzero` is handwritten ARM64 assembly. Disassemble it and you find large buffers cleared a cache line at a time with `dc zva`, non-temporal `stnp` stores for the ragged ends, and small buffers handed to `_platform_memset`. Apple does not publish this file, but the kernel's copy in XNU uses the same `dc zva` technique.[^13] Pass `-fno-builtin` so Clang has to compile the C loop itself, and the three-instruction tail call becomes a 37-instruction loop of NEON `stp q0, q0` stores, with no `dc zva`.
+The loop is gone. LLVM's `LoopIdiomRecognize` pass does real work to get here. It proves that the loop stores the same byte to consecutive addresses once per iteration, that the trip count is known before the loop starts, and that nothing else in the loop touches the bytes being written. Then it deletes the loop and emits `@llvm.memset`. On Darwin the backend lowers a memset of zero to `bzero`, so the call lands in `_bzero` inside Apple's `libsystem_platform.dylib`.[^12] Byte fills are only the simplest case. On Darwin, a loop that stores `1.0f` into every element of a `float` array becomes a call to `memset_pattern16`.
 
-```mermaid
-flowchart TD
-    C["'Fast C' Codebase or Benchmark"]
-    C --> P1["Handwritten .S / .asm / perlasm<br/>glibc, FFmpeg, dav1d, OpenBLAS, OpenSSL, GMP"]
-    C --> P2["ISA Intrinsics + Non-Standard Extensions<br/>x86intrin.h, __builtin_expect, aligned attributes, OpenMP"]
-    C --> P3["LoopIdiomRecognize Escape Hatch<br/>C byte loop deleted -> tail-call libc assembly"]
-    C --> P4["Actual Portable ISO C Hot Loop"]
-    P4 --> H1["Aliasing blindness -> 12 saved regs & 22 runtime checks"]
-    P4 --> H2["Weak types & char* rules -> struct reloads & scalar loops"]
-    P4 --> H3["Array decay -> lengths lost at every call"]
-```
+The compiler goes to this trouble because the routine behind the call does things the vectorizer never emits. Apple's `_bzero` is handwritten ARM64 assembly. Disassemble it and you find large buffers cleared a cache line at a time with `dc zva`, non-temporal `stnp` stores for the ragged ends, and small buffers handed to `_platform_memset`. Apple does not publish this file, but the kernel's copy in XNU uses the same `dc zva` technique.[^13] Pass `-fno-builtin` so Clang has to compile the C loop itself, and the three-instruction tail call becomes a 37-instruction loop of NEON `stp q0, q0` stores, with no `dc zva`.
 
-When a language gets credit for speed on benchmarks that run inside GMP's assembly, FFmpeg's `.asm` files, `<x86intrin.h>` register scripts, and `libc`'s `_bzero`, we are not measuring C. We are measuring assembly with a C calling convention taped to the front.
+The pass is eager enough that it has to guard against itself. Write `memset` in C as a byte loop, the way a C library might, and the pass would replace the loop with a call to `memset`, the function it is compiling. So `LoopIdiomRecognize` checks the name of the enclosing function and skips any function called `memset`, `memcpy`, `strlen`, or `wcslen`.[^12] Under Clang 22.1.4 that loop inside `memset` compiles to NEON stores. The same body in a function named `my_memset` compiles to `b _memset`.
+
+The C loop never says "zero these `n` bytes." The compiler rebuilds that intent from the loop's shape, then hands the work to assembly that somebody else wrote and tuned. The fast part of that function was never C.
 
 ## Built for a PDP-11, carried forward by legacy
 
@@ -465,7 +473,7 @@ Just stop mistaking ABI inertia for a performance advantage. A systems language 
 
 [^11]: **OpenSSL Project, `crypto/perlasm/` Assembly Generation Framework.** Generates platform-specific assembly (`x86_64-xlate.pl`, `arm-xlate.pl`) for AES-GCM, SHA-256, ChaCha20, and elliptic-curve primitives to guarantee both peak SIMD throughput and constant-time execution immune to C optimizer transformations. ([GitHub](https://github.com/openssl/openssl/tree/master/crypto/perlasm))
 
-[^12]: **LLVM 22.1.4, `llvm/lib/Transforms/Scalar/LoopIdiomRecognize.cpp`.** Recognizes idiomatic C byte-fill and copy loops and replaces them with `@llvm.memset` / `@llvm.memcpy`, which the Darwin backend lowers to calls into `libc` (`_bzero` / `_memcpy`). ([GitHub](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.4/llvm/lib/Transforms/Scalar/LoopIdiomRecognize.cpp))
+[^12]: **LLVM 22.1.4, `llvm/lib/Transforms/Scalar/LoopIdiomRecognize.cpp`.** Recognizes fill and copy loops and replaces them with `@llvm.memset` / `@llvm.memcpy`, or with `memset_pattern16` where the target library has it. `LoopIdiomRecognize::runOnLoop` skips functions named `memset`, `memcpy`, `strlen`, and `wcslen`. On Darwin, `SelectionDAG::getMemset` turns a zero memset into a `bzero` call, enabled by `LibcallImpls<(add bzero), isOSDarwin>` in `llvm/include/llvm/IR/RuntimeLibcalls.td`. ([LoopIdiomRecognize.cpp](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.4/llvm/lib/Transforms/Scalar/LoopIdiomRecognize.cpp), [SelectionDAG.cpp](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.4/llvm/lib/CodeGen/SelectionDAG/SelectionDAG.cpp), [RuntimeLibcalls.td](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.4/llvm/include/llvm/IR/RuntimeLibcalls.td))
 
 [^13]: **Apple XNU, `osfmk/arm64/bzero.s`.** The kernel's ARM64 `bzero`, which clears whole cache lines with `dc zva`. Apple does not publish the source of the user-space `_bzero` in `libsystem_platform.dylib`; its use of `dc zva` and `stnp` comes from disassembling the shipped library with `lldb` on macOS. ([GitHub](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/arm64/bzero.s))
 
