@@ -11,7 +11,7 @@ math: true
 
 *Part 3 of a ten-part series on serving engines from the inside. Pinned to vLLM 0.32.0 ([`5df63a7`](https://github.com/vllm-project/vllm/tree/5df63a7203cdb9328d824a27b682e77c7b9928be)) and SGLang 0.5.22 ([`baa9bef`](https://github.com/sgl-project/sglang/tree/baa9befa381511cd4d56f83980951e5a45fffc6d)). [Part 1]({% post_url 2026-10-28-anatomy-of-an-llm-serving-engine %}) mapped the five layers and [Part 2]({% post_url 2026-11-02-a-requests-life-in-vllm-v1 %}) followed a streamed request through the API frontend. This part dissects Layer 2: the iteration-level scheduler.*
 
-Picture a Llama-3.1-8B deployment on a single H100 SXM5. Forty clients are streaming at roughly 10 ms per token. GPU memory sits at 60%, nothing is timing out, and the median latency graph is flat. Then four 2,048-token prompts land in the same 50 ms window, and every active stream freezes for a quarter of a second. Under heavy load, that freeze stretches past a full second. No CUDA kernel crashed, the API server wasn't saturated, and nothing ran out of memory. A prefill-first scheduler simply halted every decoding sequence so it could push a monolithic prompt batch through the Tensor Cores.
+Picture a Llama-3.1-8B deployment on a single H100 SXM5. Forty clients are streaming at roughly 10 ms per token. GPU memory sits at 60%, nothing is timing out, and the median latency graph is flat. Then four 2,048-token prompts land in the same 50 ms window. Under the roofline model used later in this post, the step that prefills all four takes about 200 ms, and every active stream freezes for that long. No CUDA kernel crashed, the API server wasn't saturated, and nothing ran out of memory. A prefill-first scheduler simply halted every decoding sequence so it could push a monolithic prompt batch through the Tensor Cores.
 
 Those pauses are generation stalls. Preventing them without gutting prompt throughput or thrashing KV memory is Layer 2's job. On every forward pass, the scheduler answers three coupled questions: which tokens enter the batch, which running request gets evicted when KV blocks run dry, and how far ahead of the GPU the CPU schedules before waiting for sampled token IDs to come back.
 
@@ -19,13 +19,13 @@ Those pauses are generation stalls. Preventing them without gutting prompt throu
 
 Continuous batching started with Orca's iteration-level scheduling: re-evaluate the batch after every forward pass instead of waiting for the longest sequence in a static batch to finish.[^1] That solved request-level head-of-line blocking, yet left phase-level blocking intact. Prefill and decode ask opposite things of the GPU, as [Prefill and Decode Want Different Computers]({% post_url 2026-08-16-prefill-and-decode-want-different-computers %}) laid out. Prefill multiplies tall activation matrices against model weights and saturates Tensor Cores. Decode feeds one token per sequence, stalls on HBM weight reads, and leaves most of the compute array idle.
 
-Any engine that separates prefill and decode steps has to pick which phase runs next. You can read the cleanest version of that choice in `nano-vllm`'s `nanovllm/engine/scheduler.py`.[^2] On every call to `schedule()`, it drains `waiting` first, admitting whole prompts until `max_num_batched_tokens` or `BlockManager.can_allocate` stops it. If even one prompt enters, `schedule()` returns `(scheduled_seqs, True)` immediately. The `running` deque is untouched on that step. Active streams pause until `waiting` empties or hits a KV wall, punching multi-hundred-millisecond holes through inter-token latency (ITL). Flip the priority to decode-first and you merely invert the failure: waiting prompts queue behind active decodes, wrecking time to first token (TTFT).
+Any engine that separates prefill and decode steps has to pick which phase runs next. You can read the cleanest version of that choice in `nano-vllm`'s `nanovllm/engine/scheduler.py`.[^2] On every call to `schedule()`, it drains `waiting` first, admitting prompts until `max_num_batched_tokens` runs out or `BlockManager.can_allocate` returns `-1`. Only the first prompt in a step may be chunked to fit the budget. Every later prompt must fit whole. If even one prompt enters, `schedule()` returns `(scheduled_seqs, True)` immediately. The `running` deque is untouched on that step. Active streams pause until `waiting` empties or hits a KV wall, punching multi-hundred-millisecond holes through inter-token latency (ITL). Flip the priority to decode-first and you merely invert the failure: waiting prompts queue behind active decodes, wrecking time to first token (TTFT).
 
-Sarathi-Serve broke that binary choice with chunked prefills and stall-free batching.[^3] The physics sits on the hardware roofline. Take Llama-3.1-8B in BF16 on one H100 SXM5: 32 layers, hidden size $$d = 4096$$, 32 query heads, 8 KV heads (GQA-4, $$d_h = 128$$), and SwiGLU intermediate width $$14{,}336$$. That gives $$6.979 \times 10^9$$ non-embedding parameters, meaning $$13.958\text{ GB}$$ of BF16 weights read from HBM on every step and $$13.958\text{ GFLOPs}$$ of linear work per token. An H100 SXM5 peaks at 989 TFLOPS dense BF16 and 3.35 TB/s HBM3.[^4] At achieved rates of 60% MFU ($$593.4\text{ TFLOPS}$$) and 75% HBM bandwidth ($$2.5125\text{ TB/s}$$), loading weights sets a $$5.56\text{ ms}$$ floor per step, putting the linear ridge point at:
+Sarathi-Serve broke that binary choice with chunked prefills and stall-free batching.[^3] The physics sits on the hardware roofline. Take Llama-3.1-8B in BF16 on one H100 SXM5: 32 layers, hidden size $$d = 4096$$, 32 query heads, 8 KV heads (GQA-4, $$d_h = 128$$), and SwiGLU intermediate width $$14{,}336$$. The 32 decoder layers hold $$6.979 \times 10^9$$ parameters, so every token costs $$13.958\text{ GFLOPs}$$ of linear work. The full checkpoint is $$16.06\text{ GB}$$ in BF16. The $$1.05\text{ GB}$$ embedding table is only gathered, but the untied LM head is read in full, so each step streams $$15.01\text{ GB}$$ from HBM. The LM head adds $$1.05\text{ GFLOPs}$$ only for rows that sample a token. An H100 SXM5 peaks at 989 TFLOPS dense BF16 (1,979 with sparsity) and 3.35 TB/s HBM3.[^4] At achieved rates of 60% MFU ($$593.4\text{ TFLOPS}$$) and 75% HBM bandwidth ($$2.5125\text{ TB/s}$$), loading weights sets a $$5.97\text{ ms}$$ floor per step, putting the linear ridge point for prompt tokens at:
 
-$$N_{\text{ridge}} = \frac{13.958\text{ GB} / 2.5125\text{ TB/s}}{13.958\text{ GFLOPs} / 593.4\text{ TFLOPS}} \approx 236\text{ tokens}$$
+$$N_{\text{ridge}} = \frac{15.01\text{ GB} / 2.5125\text{ TB/s}}{13.958\text{ GFLOPs} / 593.4\text{ TFLOPS}} \approx 254\text{ tokens}$$
 
-At datasheet peaks, that ridge is 295 tokens. Either way, 48 active decodes use only a fifth of the Tensor Cores during linear projections. Slice an incoming prompt into chunks and pack them into the same step as those decodes, and the first ~190 prompt tokens ride inside the weight-loading shadow.
+At datasheet peaks, that ridge is 317 tokens. Either way, 48 active decodes use only a fifth of the Tensor Cores during linear projections. Slice an incoming prompt into chunks and pack them into the same step as those decodes, and the first ~200 prompt tokens ride inside the weight-loading shadow.
 
 vLLM V1 went further and erased the phase distinction from the scheduler's data model.[^5] In V0, chunked prefill was layered onto separate prefill and decode structures with brittle feature combinations. In V1 (`vllm/v1/core/sched/scheduler.py`), there is no `is_prefill` branch at the top of `schedule()`.[^6] Every request is two counters: `num_computed_tokens` (tokens with KV state already on GPU) and `num_tokens_with_spec` (prompt tokens, generated outputs, and any speculative drafts). Every step gets one scalar budget:
 
@@ -50,6 +50,12 @@ def schedule(self) -> SchedulerOutput:
     num_scheduled_tokens: dict[str, int] = {}
 
     token_budget = self.max_num_scheduled_tokens  # initialized from max_num_batched_tokens
+    num_running, num_waiting = self.get_request_counts()
+    long_prefill_token_threshold = (
+        self.scheduler_config.long_prefill_token_threshold
+        if num_running + num_waiting > 1
+        else 0
+    )
 
     # 1. Phase 1: Running requests claim budget first (FCFS or priority order).
     #    This covers both active decodes (1 token) and in-progress partial prefills.
@@ -62,12 +68,10 @@ def schedule(self) -> SchedulerOutput:
             - request.num_computed_tokens
         )
         # 2. Clamp long partial prefills so one 64K prompt cannot monopolize every
-        #    step while short prompts starve in waiting. Skipped if this request is
-        #    the only work available so idle GPUs are not throttled.
-        if (
-            0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens
-        ):
-            num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+        #    step while short prompts starve in waiting. The threshold defaults
+        #    to 0 (off), and it is dropped when only one request exists.
+        if 0 < long_prefill_token_threshold < num_new_tokens:
+            num_new_tokens = long_prefill_token_threshold
         num_new_tokens = min(num_new_tokens, token_budget)
 
         # 3. Ask L3 (KVCacheManager) for physical blocks. If the free list is empty,
@@ -78,7 +82,11 @@ def schedule(self) -> SchedulerOutput:
             )
             if new_blocks is not None:
                 break
-            victim = self._select_preemption_victim()
+            if self.policy == SchedulingPolicy.PRIORITY:
+                victim = max(self.running, key=lambda r: (r.priority, r.arrival_time))
+                self.running.remove(victim)
+            else:
+                victim = self.running.pop()  # FCFS: newest running request
             self._preempt_request(victim)
             preempted_reqs.append(victim)
             if victim == request:
@@ -102,15 +110,13 @@ def schedule(self) -> SchedulerOutput:
 
             # 5. Query L3 prefix cache BEFORE charging token_budget. Cached prompt
             #    blocks count toward num_computed_tokens without burning FLOPs.
-            new_computed_blocks, num_new_local_computed = (
+            #    get_computed_blocks caps the hit at num_tokens - 1, so at least
+            #    the last prompt token is recomputed to produce logits.
+            new_computed_blocks, num_new_local_computed, _ = (
                 self.kv_cache_manager.get_computed_blocks(request)
             )
             num_computed = request.num_computed_tokens + num_new_local_computed
             num_new_tokens = min(request.num_tokens - num_computed, token_budget)
-            if num_new_tokens == 0:
-                # Recompute the last prompt token so the runner produces logits for output #1.
-                num_computed -= 1
-                num_new_tokens = 1
 
             new_blocks = self.kv_cache_manager.allocate_slots(
                 request, num_new_tokens, new_computed_blocks=new_computed_blocks
@@ -136,11 +142,11 @@ Five details in that loop carry most of the scheduler's invariants.
 
 First, step 4 (`if not preempted_reqs:`): when Phase 1 runs out of memory, `_preempt_request` frees the victim's blocks, sets `victim.num_computed_tokens = 0`, marks it `RequestStatus.PREEMPTED`, and prepends it to `waiting`. Because `preempted_reqs` is non-empty, Phase 2 is skipped completely on that step. Admitting fresh prompts into a step that just evicted a running sequence causes immediate KV thrashing. Skipping Phase 2 lets surviving requests finish and drain KV pressure first.
 
-Second, step 5 on a 100% prefix-cache hit (`num_computed == request.num_tokens`): vLLM steps `num_computed` back by one and forces `num_new_tokens = 1`. KV caches store keys and values, not logits, so the model runner must re-evaluate the last prompt token to sample output token 1.
+Second, step 5 on a 100% prefix-cache hit. `KVCacheManager.get_computed_blocks` caps the lookup at `max_cache_hit_length = request.num_tokens - 1`.[^6] KV caches store keys and values, not logits, so the model runner must re-evaluate at least the last prompt token to sample output token 1. Hits are whole blocks, so the cap usually drops the entire last block, and that block's tokens are recomputed.
 
 Third, queue structure in `vllm/v1/core/sched/request_queue.py`.[^8] Under default `FCFS`, `self.waiting` is an `FCFSRequestQueue` (`collections.deque`). Preemption pops the youngest running sequence (`self.running.pop()`) and calls `prepend_request` (`appendleft`), placing it ahead of fresh arrivals so partially finished work drains instead of starving. Under `PRIORITY`, `self.waiting` is a `PriorityRequestQueue` (`heapq` keyed on `(priority, arrival_time)`). Preemption evicts the lowest-priority running sequence (breaking ties by latest arrival), and re-insertion follows the heap key rather than jumping to the front. Watch out for `PRIORITY` under sustained load: without aging, low-priority requests can be preempted indefinitely whenever high-priority traffic keeps KV memory full.
 
-Fourth, step 2 (`long_prefill_token_threshold`, paired with `max_num_partial_prefills` and `max_long_partial_prefills`).[^6][^7] Running-first scheduling has a fairness trap without them. Suppose `max_num_batched_tokens = 2048` and one 64,000-token RAG prompt enters `running`. Because Phase 1 walks `running` before `waiting`, that single prompt eats almost all 2,048 tokens for more than 30 consecutive steps while 128-token interactive prompts pile up in `waiting`. Clamping long prefills and setting `max_num_partial_prefills > max_long_partial_prefills` lets short prompts jump in and clear in one step.
+Fourth, step 2 (`long_prefill_token_threshold`).[^6][^7] Running-first scheduling has a fairness trap without it. Suppose `max_num_batched_tokens = 2048` and one 64,000-token RAG prompt enters `running`. Because Phase 1 walks `running` before `waiting`, that single prompt eats almost all 2,048 tokens for more than 30 consecutive steps while 128-token interactive prompts pile up in `waiting`. The threshold defaults to `0`, which disables the clamp, so you have to set it. Setting it below the budget caps each long chunk and leaves room for short prompts to clear in one step. `long_prefill_token_threshold_adaptive` floors that cap at `max_num_batched_tokens` divided by the number of queued and running requests. There is no `max_num_partial_prefills` or `max_long_partial_prefills` knob at this commit.
 
 Fifth, `if new_blocks is None: break` in Phase 2. `FCFS` stops at the head of `waiting` when memory cannot fit that request, even if a smaller prompt behind it would fit. Skipping ahead would starve long prompts under steady churn.
 
@@ -176,13 +182,13 @@ flowchart TB
 
 Most tuning guides reduce `--max-num-batched-tokens` to one slogan: small budgets protect ITL, large budgets help TTFT and throughput. That hides two mechanics that appear as soon as you model the step roofline: cross-chunk KV re-reads and Little's Law occupancy growth.
 
-Start with KV re-reads. An unchunked prefill of length $$P$$ computes $$Q K^T$$ and $$P V$$ in SRAM tiles and writes K and V to HBM once. Split that prompt into $$k$$ chunks of size $$c$$ across $$k$$ steps, and between steps the GPU streams $$13.96\text{ GB}$$ of Llama-3.1-8B weights (or $$34.23\text{ GB}$$ per GPU on Llama-3.1-70B at TP=4) through an H100's 50 MB L2 cache. Every KV block from chunk 1 is evicted from L2 before chunk 2 starts. Chunk $$j$$ (at offset $$o_j = (j - 1) c$$) must stream all $$o_j$$ prior KV tokens back from HBM. Summing over $$k$$ chunks gives a lower bound on extra HBM KV traffic (assuming L2 shares reads across query tiles within one chunk):
+Start with KV re-reads. An unchunked prefill of length $$P$$ computes $$Q K^T$$ and $$P V$$ in SRAM tiles and writes K and V to HBM once. Split that prompt into $$k$$ chunks of size $$c$$ across $$k$$ steps, and between steps the GPU streams $$15.01\text{ GB}$$ of Llama-3.1-8B weights (or $$34.75\text{ GB}$$ per GPU on Llama-3.1-70B at TP=4) through an H100's 50 MB L2 cache. Every KV block from chunk 1 is evicted from L2 before chunk 2 starts. Chunk $$j$$ (at offset $$o_j = (j - 1) c$$) must stream all $$o_j$$ prior KV tokens back from HBM. Summing over $$k$$ chunks gives a lower bound on extra HBM KV traffic (assuming L2 shares reads across query tiles within one chunk):
 
 $$V_{\text{reread}} = B_{\text{kv}} \sum_{j=1}^{k} (j - 1) c = B_{\text{kv}} \cdot c \frac{k(k - 1)}{2} \approx \frac{k - 1}{2} P B_{\text{kv}}$$
 
 Split a prompt into 5 chunks and you re-read roughly $$2\times$$ its KV footprint. Worse is the straggler tail-chunk trap. Set `max_num_batched_tokens = 1024` for 1,024-token prompts and assume each prompt clears in one step. It won't. Phase 1 serves `running` first: 45 active decodes claim 45 tokens, leaving 979 tokens for the incoming prompt. The remaining 45 tokens spill into the next step and force FlashAttention to re-read all 979 prior KV tokens from HBM just to finish 4% of the prompt.
 
-To map the Pareto curve without pretending to run a GPU sweep, the Python script below builds an analytical discrete-event simulator of Llama-3.1-8B (BF16) on one H100 SXM5 (60% MFU, 75% HBM3 bandwidth, 0.8 ms step floor, 380,000-token KV pool) serving Poisson arrivals of 1,024-in / 128-out requests across budgets `256, 512, 1024, 2048, 4096` plus a `nano-vllm`-style `prefill_first` baseline.
+To map the Pareto curve without pretending to run a GPU sweep, the Python script below builds an analytical discrete-event simulator of Llama-3.1-8B (BF16) on one H100 SXM5 (60% MFU, 75% HBM3 bandwidth, 0.8 ms step floor, 380,000-token KV pool, `max_num_seqs = 256`) serving Poisson arrivals of 1,024-in / 128-out requests across budgets `256, 512, 1024, 2048, 4096` plus a `nano-vllm`-style `prefill_first` baseline. Stock vLLM at this commit raises a `ValueError` when `max_num_batched_tokens` is below `max_num_seqs`, and its API-server default on an H100 is `max_num_seqs = 1024`.[^7] Reproducing the 256 and 512 points on a real engine therefore needs `--max-num-seqs` lowered to the budget or below.
 
 ```python
 # Analytical discrete-event model (not a GPU measurement).
@@ -192,8 +198,10 @@ from dataclasses import dataclass, field
 import math
 import random
 
-WEIGHT_BYTES = 6.979e9 * 2.0          # 13.958 GB non-embedding weights per step
-LINEAR_FLOPS_PER_TOK = 6.979e9 * 2.0  # 13.958 GFLOPs/token (QKV/O + SwiGLU MLP)
+VOCAB = 128_256
+WEIGHT_BYTES = (8.030e9 - VOCAB * 4096) * 2.0  # 15.01 GB: all weights but the embedding
+LINEAR_FLOPS_PER_TOK = 6.979e9 * 2.0  # 13.958 GFLOPs/token through 32 decoder layers
+LM_HEAD_FLOPS = 2.0 * VOCAB * 4096    # 1.05 GFLOPs per row that samples a token
 LAYERS, HIDDEN = 32, 4096
 KV_BYTES_PER_TOK = 2 * 32 * 8 * 128 * 2  # 128 KB/token (GQA-4, BF16)
 EFF_TFLOPS = 0.60 * 989e12            # 593.4 TFLOPS achieved BF16 compute
@@ -218,13 +226,16 @@ class Req:
 
 def step_roofline_s(scheduled: list[tuple[Req, int]]) -> tuple[float, int]:
     total_tokens = sum(n for _, n in scheduled)
-    # 1. Linear projections hit the roofline ridge at ~236 tokens.
+    # Decodes and final prefill chunks run the LM head. Earlier chunks skip it.
+    sampled = sum(1 for r, n in scheduled if r.num_computed + n >= r.prompt_len)
+    # 1. Linear projections hit the roofline ridge at ~254 prompt tokens.
     t_linear = max(
         WEIGHT_BYTES / EFF_HBM_BW,
-        (total_tokens * LINEAR_FLOPS_PER_TOK) / EFF_TFLOPS,
+        (total_tokens * LINEAR_FLOPS_PER_TOK + sampled * LM_HEAD_FLOPS)
+        / EFF_TFLOPS,
     )
     # 2. Attention: decodes stream full KV; chunked prefills re-read prior chunks'
-    #    KV from HBM because the 14 GB weight sweep evicts L2 between steps.
+    #    KV from HBM because the 15 GB weight sweep evicts L2 between steps.
     kv_read_tokens, reread_kv_tokens, attn_flops = 0, 0, 0.0
     for req, n in scheduled:
         o = req.num_computed
@@ -361,7 +372,7 @@ def simulate(
     }
 
 
-def run_sweep(qps: float, n_reqs: int = 600, seed: int = 2026) -> None:
+def run_sweep(qps: float, n_reqs: int = 9600, seed: int = 2026) -> None:
     rng, t, wl = random.Random(seed), 0.0, []
     for i in range(n_reqs):
         t += rng.expovariate(qps)
@@ -371,41 +382,41 @@ def run_sweep(qps: float, n_reqs: int = 600, seed: int = 2026) -> None:
     print("prefill_first", 4096, simulate(wl, 4096, policy="prefill_first"))
 ```
 
-Running 600 Poisson requests (measuring the steady-state middle 400, seed 2026) at 24 requests/s (moderate load) and 32 requests/s (near saturation) yields these exact curves. First, 24 requests/s:
+The tables below are the simulator's output, not a measured run. `run_sweep` draws 9,600 Poisson requests (seed 2026) and reports the middle 9,400. Both rates sit below every configuration's saturated capacity (about 26 requests/s at `budget = 256`, shown below), so the queues reach a steady state instead of growing with run length. First, 20 requests/s (moderate load):
 
 | Policy | `token_budget` | TTFT p50 | TTFT p99 | ITL p50 | ITL p99 | Avg chunks | KV re-read | Avg decodes | Output tok/s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `v1_unified` | 256 | 105.7 ms | 346.8 ms | 8.25 ms | 8.51 ms | 5.34 | 223.2% | 23.3 | 2,901 |
-| `v1_unified` | 512 | 72.9 ms | 224.6 ms | 14.64 ms | 15.82 ms | 3.07 | 117.5% | 34.8 | 2,898 |
-| `v1_unified` | 1,024 | 66.2 ms | 168.9 ms | 9.97 ms | 28.95 ms | 2.00 | 80.0% | 44.8 | 2,891 |
-| `v1_unified` | 2,048 | 55.7 ms | 163.7 ms | 10.23 ms | 53.47 ms | 1.22 | 20.3% | 49.4 | 2,888 |
-| `v1_unified` | 4,096 | 55.2 ms | 167.0 ms | 10.31 ms | 101.06 ms | 1.01 | 1.6% | 50.2 | 2,887 |
-| `prefill_first` | 4,096 | 44.2 ms | 144.5 ms | 11.41 ms | 236.53 ms | 1.00 | 0.0% | 47.3 | 2,875 |
+| `v1_unified` | 256 | 69.0 ms | 319.6 ms | 8.09 ms | 8.55 ms | 5.23 | 219.9% | 20.5 | 2,572 |
+| `v1_unified` | 512 | 57.7 ms | 221.7 ms | 9.48 ms | 15.76 ms | 3.03 | 124.4% | 28.8 | 2,572 |
+| `v1_unified` | 1,024 | 61.0 ms | 176.4 ms | 9.31 ms | 28.60 ms | 2.00 | 88.4% | 35.6 | 2,571 |
+| `v1_unified` | 2,048 | 44.8 ms | 169.4 ms | 9.45 ms | 52.64 ms | 1.18 | 16.7% | 38.1 | 2,571 |
+| `v1_unified` | 4,096 | 44.7 ms | 178.5 ms | 9.47 ms | 76.57 ms | 1.01 | 0.8% | 38.5 | 2,571 |
+| `prefill_first` | 4,096 | 36.4 ms | 147.6 ms | 10.09 ms | 183.95 ms | 1.00 | 0.0% | 37.6 | 2,571 |
 
-Now push the same engine into heavy load at 32 requests/s:
+Now push the same engine into heavy load at 24 requests/s, about 92% of the smallest budget's capacity:
 
 | Policy | `token_budget` | TTFT p50 | TTFT p99 | ITL p50 | ITL p99 | Avg chunks | KV re-read | Avg decodes | Output tok/s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `v1_unified` | 256 | 1,971.9 ms | 2,828.0 ms | 8.46 ms | 8.49 ms | 5.50 | 222.8% | 26.7 | 3,224 |
-| `v1_unified` | 512 | 1,305.6 ms | 1,870.6 ms | 16.10 ms | 16.13 ms | 3.25 | 112.0% | 50.1 | 3,377 |
-| `v1_unified` | 1,024 | 802.8 ms | 1,241.0 ms | 31.38 ms | 31.47 ms | 2.12 | 59.2% | 87.5 | 3,458 |
-| `v1_unified` | 2,048 | 290.5 ms | 622.1 ms | 61.61 ms | 62.09 ms | 1.51 | 26.9% | 130.0 | 3,508 |
-| `v1_unified` | 4,096 | 208.4 ms | 466.9 ms | 45.41 ms | 111.75 ms | 1.16 | 7.0% | 141.4 | 3,518 |
-| `prefill_first` | 4,096 | 411.1 ms | 872.9 ms | 21.37 ms | 1,110.33 ms | 1.00 | 0.0% | 103.0 | 3,440 |
+| `v1_unified` | 256 | 186.1 ms | 1,008.9 ms | 8.49 ms | 8.55 ms | 5.40 | 221.1% | 25.5 | 3,081 |
+| `v1_unified` | 512 | 93.2 ms | 547.7 ms | 15.26 ms | 16.25 ms | 3.12 | 115.6% | 40.9 | 3,083 |
+| `v1_unified` | 1,024 | 79.6 ms | 330.4 ms | 15.69 ms | 31.00 ms | 2.02 | 75.5% | 56.1 | 3,083 |
+| `v1_unified` | 2,048 | 67.9 ms | 239.9 ms | 12.07 ms | 56.27 ms | 1.26 | 21.3% | 64.2 | 3,083 |
+| `v1_unified` | 4,096 | 61.1 ms | 237.8 ms | 12.13 ms | 102.30 ms | 1.03 | 2.3% | 65.9 | 3,083 |
+| `prefill_first` | 4,096 | 50.3 ms | 192.7 ms | 13.48 ms | 289.66 ms | 1.00 | 0.0% | 60.9 | 3,081 |
 
 Four behaviors jump out of those numbers, and every one of them trips up production tuning.
 
-**Median ITL lies.** At 24 requests/s, `ITL p50` at `budget = 512` (14.64 ms) looks *slower* than at `1024` (9.97 ms) or `2048` (10.23 ms). Splitting 1,024-token prompts into 3.07 chunks spreads prefill compute across more than half of all steps, making the median step compute-bound. At `2048`, prompts clear in 1.22 chunks, so most steps are 10 ms decode passes while prefill steps stall every stream for 53.5 ms. Don't tune chunk budgets off p50 ITL: raising the budget from 512 to 2,048 cut p50 by 30% while multiplying p99 by 3.4×.
+**Median ITL lies.** At 24 requests/s, `ITL p50` at `budget = 512` (15.26 ms) looks *slower* than at `2048` (12.07 ms) or `4096` (12.13 ms). Splitting 1,024-token prompts into 3.12 chunks puts a prefill chunk into most steps, making the median step compute-bound. At `2048`, prompts clear in 1.26 chunks, so most steps are ~12 ms decode passes while prefill steps stall every stream for up to 56 ms. Don't tune chunk budgets off p50 ITL: raising the budget from 512 to 2,048 cut p50 by 21% while multiplying p99 by 3.5×.
 
-**The straggler cliff sits at `token_budget == prompt_len`.** At 24 requests/s and `budget = 1024`, prompts average 2.00 chunks and re-read 80.0% of their KV cache because 44.8 active decodes claim budget first. Raising the budget to 2,048 drops chunk count to 1.22 and cuts re-reads 4× to 20.3%. When prompts cluster near length $$P$$, budget for $$P$$ plus steady-state decode concurrency.
+**The straggler cliff sits at `token_budget == prompt_len`.** At 20 requests/s and `budget = 1024`, prompts average 2.00 chunks and re-read 88.4% of their KV cache because 35.6 active decodes claim budget first. Raising the budget to 2,048 drops chunk count to 1.18 and cuts re-reads 5.3× to 16.7%. When prompts cluster near length $$P$$, budget for $$P$$ plus steady-state decode concurrency.
 
-**Small budgets bleed throughput under saturation.** At 32 requests/s, `budget = 256` holds `ITL p99` to 8.49 ms, yet loses 9.1% throughput against `4096` (3,224 vs. 3,518 tok/s) and climbs 9.5× in `TTFT p50` (1,971.9 ms vs. 208.4 ms) from 4× more step-floor overhead and 222.8% KV re-reads. Compare `v1_unified` at 4,096 against `prefill_first` at 4,096: `prefill_first` pushes `ITL p99` past a full second (1,110.33 ms) while losing both TTFT (411.1 ms) and throughput (3,440 tok/s) because decode-only iterations sit below the 236-token ridge point.
+**Small budgets bleed capacity.** Call `run_sweep(1000.0)` and the queue never drains, so `Output tok/s` reads as each configuration's saturated capacity: 3,337 tok/s at `budget = 256` against 3,656 at `4096`, 8.7% less, because 5.49 chunks per prompt re-read 222% of each prompt's KV. At 24 requests/s that gap is the difference between 92% and 84% utilization. `budget = 256` holds `ITL p99` to 8.55 ms, yet its `TTFT p50` is 3.0× the `4096` figure (186.1 ms vs. 61.1 ms) and its `TTFT p99` is 4.2× (1,008.9 ms vs. 237.8 ms). Compare `v1_unified` at 4,096 against `prefill_first` at 4,096 at the same rate. `prefill_first` wins on TTFT (50.3 ms p50) but pushes `ITL p99` to 289.66 ms, 2.8× the unified figure, and saturates 1.7% lower (3,594 tok/s) because its decode-only iterations sit far below the ridge point.
 
-**Little's Law couples `token_budget` to KV pressure.** At 32 requests/s, `Avg decodes` climbs from 26.7 (`budget = 256`) to 141.4 (`budget = 4096`). Slower ITL extends decode residency, and by Little's Law ($$N = \lambda W$$), 5.3× longer residency pins 5.3× more live KV blocks in HBM at the exact same arrival rate. On a memory-tight GPU, raising `max_num_batched_tokens` to cure TTFT can push the engine straight into preemption.
+**Little's Law couples `token_budget` to KV pressure.** At 24 requests/s every configuration keeps up with arrivals, so the system is in steady state. `Avg decodes`, a per-step average, climbs from 25.5 (`budget = 256`) to 65.9 (`budget = 4096`). By Little's Law ($$N = \lambda W$$), more than 2.5× as many decodes in residence at the same arrival rate means each decode stays more than 2.5× longer, and it pins its KV blocks in HBM for that whole time. On a memory-tight GPU, raising `max_num_batched_tokens` to cure TTFT can push the engine straight into preemption.
 
 ## Preemption: why V1 killed PCIe swap, and where recompute loses
 
-When KV blocks run out, vLLM V0 supported two modes: `SWAP` (DMA evicted blocks over PCIe to pinned host RAM via `--swap-space`, then DMA them back on resume) and `RECOMPUTE` (free the blocks, reset `num_computed_tokens` to zero, and re-prefill prompt plus generated tokens later).[^10] vLLM V1 dropped CPU swap preemption and kept only recomputation; `--swap-space` is dead code on the V1 path.[^5][^9]
+When KV blocks run out, vLLM V0 supported two modes: `SWAP` (DMA evicted blocks over PCIe to pinned host RAM via `--swap-space`, then DMA them back on resume) and `RECOMPUTE` (free the blocks, reset `num_computed_tokens` to zero, and re-prefill prompt plus generated tokens later).[^10] V0's scheduler already defaulted to `RECOMPUTE` for single-sequence requests, with the comment that recomputation "incurs lower overhead than swapping". It used `SWAP` only for multi-sequence groups such as beam search, or when the user forced it.[^11] vLLM V1 dropped CPU swap preemption and kept only recomputation. The pinned tree's design notes record that the `--swap-space` flag has been removed.[^12]
 
 The common explanation is that modern GPUs prefill faster than PCIe moves KV blocks. That slogan does not survive the arithmetic on GQA models.
 
@@ -417,14 +428,14 @@ Standalone recomputation from scratch (0% prefix hit) pays linear GEMM FLOPs plu
 
 $$t_{\text{recomp}} = \frac{S \cdot F_{\text{lin}} + 2 L d S^2}{\text{TP} \cdot F_{\text{GPU}}}$$
 
-Plug in H100 SXM5 numbers (60% MFU gives $$593.4\text{ TFLOPS}$$ BF16 and $$1{,}187.4\text{ TFLOPS}$$ FP8 per GPU; realistic pinned unidirectional DMA delivers ~25 GB/s on PCIe Gen4 x16 and ~50 GB/s on PCIe Gen5 x16, out of 31.5 GB/s and 63.0 GB/s raw payloads).[^4] Here is the breakeven across Llama-2-7B (MHA, 512 KB/token, TP=1), Llama-3.1-8B (GQA-4, 128 KB/token, TP=1), and Llama-3.1-70B (GQA-8, 320 KB/token total or 80 KB/token/GPU, TP=4):
+Plug in H100 SXM5 numbers. At 60% MFU, the datasheet's dense peaks give $$593.4\text{ TFLOPS}$$ BF16 and $$1{,}187.4\text{ TFLOPS}$$ FP8 per GPU.[^4] For PCIe, assume pinned unidirectional DMA sustains 25 GB/s on Gen4 x16 and 50 GB/s on Gen5 x16. That is about 79% of the 31.5 GB/s and 63.0 GB/s that 16 lanes carry at 16 and 32 GT/s after 128b/130b encoding. Here is the breakeven across Llama-2-7B (MHA, 512 KB/token, TP=1), Llama-3.1-8B (GQA-4, 128 KB/token, TP=1), and Llama-3.1-70B (GQA-8, 320 KB/token total or 80 KB/token/GPU, TP=4):
 
 | Model (TP) | Seq len $$S$$ | KV size | PCIe Gen4 RT | PCIe Gen5 RT | Recomp BF16 (0% hit) | Recomp BF16 (75% hit) | Recomp FP8 (0% hit) | Piggybacked BF16 (0% hit) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Llama-2-7B MHA (1) | 4,096 | 2,148 MB | 171.8 ms | 85.9 ms | 96.8 ms | 25.6 ms | 48.4 ms | 16.2 ms |
+| Llama-2-7B MHA (1) | 4,096 | 2,147 MB | 171.8 ms | 85.9 ms | 96.8 ms | 25.6 ms | 48.4 ms | 16.2 ms |
 | Llama-3.1-8B GQA (1) | 1,024 | 134 MB | 10.7 ms | 5.4 ms | 24.6 ms | 6.2 ms | 12.3 ms | 0.6 ms |
 | Llama-3.1-8B GQA (1) | 4,096 | 537 MB | 43.0 ms | 21.5 ms | 103.8 ms | 27.3 ms | 51.9 ms | 9.6 ms |
-| Llama-3.1-8B GQA (1) | 16,384 | 2,148 MB | 171.8 ms | 85.9 ms | 504.0 ms | 148.2 ms | 251.9 ms | 153.2 ms |
+| Llama-3.1-8B GQA (1) | 16,384 | 2,147 MB | 171.8 ms | 85.9 ms | 504.0 ms | 148.2 ms | 251.9 ms | 153.2 ms |
 | Llama-3.1-8B GQA (1) | 32,768 | 4,295 MB | 343.6 ms | 171.8 ms | 1,245.2 ms | 400.2 ms | 622.3 ms | 613.8 ms |
 | Llama-3.1-70B GQA (4) | 4,096 | 1,342 MB | 26.8 ms | 13.4 ms | 245.5 ms | 63.1 ms | 122.7 ms | 10.6 ms |
 | Llama-3.1-70B GQA (4) | 16,384 | 5,369 MB | 107.4 ms | 53.7 ms | 1,093.2 ms | 301.1 ms | 546.3 ms | 169.9 ms |
@@ -433,10 +444,10 @@ On 2023-era MHA models like Llama-2-7B over PCIe Gen4, the textbook slogan held:
 
 Yet vLLM V1 still made the right call. Four systems realities explain why:
 
-1. **Piggybacked recompute beats PCIe up to ~8K tokens.** Under chunked prefill, recompute tokens ride inside the 236-token compute shadow of active decode weight reads (the final column models 200-token chunks below the ridge point, paying only attention FLOPs and cross-chunk HBM KV reads). At $$S = 4096$$, marginal recompute costs 9.6 ms on 8B and 10.6 ms on 70B TP=4, faster than idealized PCIe Gen5 round-trips on both.
+1. **Piggybacked recompute beats PCIe for short and medium contexts.** Under chunked prefill, recompute tokens ride inside the compute shadow of active decode weight reads. The final column models 200-token chunks, below the ridge point of about 254 tokens on 8B and 240 on 70B at TP=4, so they pay only attention FLOPs and cross-chunk HBM KV reads. At $$S = 4096$$, marginal recompute costs 9.6 ms on 8B and 10.6 ms on 70B TP=4, faster than idealized PCIe Gen5 round-trips on both. By the same model, the Gen5 crossover sits near 9,200 tokens on 8B and 5,200 tokens on 70B at TP=4.
 2. **Freeing blocks in V1 preserves prefix hashes.** Calling `kv_cache_manager.free(victim)` decrements ref counts and pushes blocks onto `BlockPool`'s LRU free list without erasing them. Shared system prompts stay pinned by other running requests, and unshared prompt blocks often survive until one sequence finishes and the prepended victim resumes. A 75% prefix hit cuts standalone BF16 recompute nearly 4× (103.8 ms to 27.3 ms on 8B).
-3. **Paged KV swap is never contiguous bulk DMA.** A 16-token block on Llama-3.1-70B (TP=4, 80 layers) is **16 KB per layer per GPU** (64 KB on 8B). Moving scattered paged blocks requires thousands of tiny non-contiguous transfers (or GPU gather/scatter staging kernels), dropping achieved PCIe throughput far below 50 GB/s and adding cross-rank sync stalls.
-4. **Swap adds state complexity without preventing overload.** A dual-tier GPU/CPU block allocator, swap maps in `SchedulerOutput`, and swap-aware prefix caching doubled V0's scheduler surface area, yet still fell back to recompute once host swap space filled.
+3. **Paged KV swap is never contiguous bulk DMA.** A 16-token block on Llama-3.1-70B (TP=4, 80 layers) is **16 KB per layer per GPU** (64 KB on 8B). Moving scattered paged blocks takes thousands of small non-contiguous transfers, or a GPU gather/scatter staging kernel. Each small copy pays its own setup cost, so the bulk rates assumed above are an upper bound for paged swap, and TP ranks must also stay in step.
+4. **Swap adds state complexity without preventing overload.** A host block tier, `blocks_to_swap_in` and `blocks_to_swap_out` lists on every scheduler output, and a `SWAPPED` request state all lived in V0's scheduler. It still didn't degrade gracefully. When host swap space filled, `_swap_out` raised `RuntimeError("Aborted due to the lack of CPU swap space...")`, and a `FIXME` next to it notes that this aborts the entire engine rather than one request.[^11]
 
 Recompute still loses in two clear regimes. First, **long uncached reasoning traces ($$S \ge 16{,}384$$)**: quadratic $$2 L d S^2$$ attention overtakes everything, pushing marginal attention to 613.8 ms at $$S = 32{,}768$$ on 8B against 171.8 ms of contiguous Gen5 transfer, with almost zero prefix sharing on generated chain-of-thought tokens. V1 addresses that with asynchronous L3 KV offloading (`KVConnector`), not synchronous L2 swap. Second, **disaggregated decode nodes**: as [Two Schedulers, One SLO]({% post_url 2026-08-20-two-schedulers-one-slo %}) traced from llm-d field tests, recomputing prompt plus generated tokens on a decode-provisioned replica triggers cascading lockups. Recompute assumes the preempting replica can prefill cheaply.
 
@@ -444,7 +455,7 @@ Recompute still loses in two clear regimes. First, **long uncached reasoning tra
 
 Even a lean Python scheduler spends a fraction of a millisecond walking queues, allocating blocks, and writing `SchedulerOutput` into the shared-memory ring buffer from [Part 1]({% post_url 2026-10-28-anatomy-of-an-llm-serving-engine %}). On 6 ms decode steps, 1 ms of host work wastes 14% of the GPU. In synchronous `EngineCore.step()`, the CPU cannot schedule step $$t+1$$ until step $$t$$ finishes sampling and copies token IDs back over PCIe, inserting a synchronous D2H barrier between every pair of forward passes.
 
-vLLM V1 removes that bubble by default using `AsyncScheduler` (`vllm/v1/core/sched/async_scheduler.py`) and `EngineCore.step_with_batch_queue` (`vllm/v1/engine/core.py`).[^11][^12] When async scheduling is enabled, `max_concurrent_batches` is 2.[^12] A FIFO `batch_queue` holds up to two in-flight `(future, scheduler_output)` pairs so CPU scheduling for step $$t+1$$ overlaps GPU execution of step $$t$$.
+vLLM V1 removes that bubble by default using `AsyncScheduler` (`vllm/v1/core/sched/async_scheduler.py`) and `EngineCore.step_with_batch_queue` (`vllm/v1/engine/core.py`).[^13][^14] When async scheduling is enabled at PP=1, `max_concurrent_batches` is 2.[^14] A FIFO `batch_queue` holds up to two in-flight `(future, scheduler_output, exec_future)` tuples so CPU scheduling for step $$t+1$$ overlaps GPU execution of step $$t$$.
 
 ```mermaid
 sequenceDiagram
@@ -458,73 +469,77 @@ sequenceDiagram
     S->>S: schedule(step t+1) using lookahead and -1 input placeholder
     S->>Q: dispatch SchedulerOutput(t+1)
     G-->>G: step t samples token IDs on GPU, starts async D2H copy
-    G->>G: patch -1 input_ids of t+1 from on-device sampled_token_ids(t)
+    G->>G: copy on-device sampled tokens of t into input_ids of t+1
     G->>G: execute_model(t+1) with zero host sync
-    G-->>S: future(t).result() completes via _async_copy_ready_event
+    G-->>S: future(t).result() completes via async_copy_ready_event
     S->>S: update_from_output(t), decrement placeholder, check EOS
 ```
 
 Launching step $$t+1$$ before step $$t$$'s tokens reach the host splits across Layer 2 and Layer 4:
 
-- **CPU (`AsyncScheduler`):** After `schedule()` builds batch $$t$$, `_update_after_schedule` assumes every sampling request (a decode or final prefill chunk) will produce $$1 + k$$ tokens and stay alive for step $$t+1$$. It increments `request.num_output_placeholders` by $$1 + k$$ and writes `-1` sentinels into `spec_token_ids`.[^11] On the next `schedule()` call, `num_output_placeholders` advances effective length so Layer 3 allocates the next KV slot without knowing the real token ID yet.
-- **GPU (`GPUModelRunner`):** Step $$t$$ returns an `AsyncGPUModelRunnerOutput` instead of blocking on D2H copy.[^13] `sampled_token_ids` stays on device while a non-blocking host transfer runs behind `_async_copy_ready_event`. Before launching step $$t+1$$, `GPUModelRunner` patches `-1` entries in batch $$t+1$$'s `input_ids` straight from step $$t$$'s GPU-resident `sampled_token_ids` tensor. Zero host sync sits between consecutive forward passes.
+- **CPU (`AsyncScheduler`):** After `schedule()` builds batch $$t$$, `_update_after_schedule` skips requests still mid-prefill (`is_prefill_chunk`). It assumes every sampling request (a decode or final prefill chunk) will produce $$1 + k$$ tokens and stay alive for step $$t+1$$. It increments `request.num_output_placeholders` by $$1 + k$$ and writes `-1` placeholders into `spec_token_ids`.[^13] On the next `schedule()` call, `num_output_placeholders` advances effective length so Layer 3 allocates the next KV slot without knowing the real token ID yet.
+- **GPU (`GPUModelRunner`):** Step $$t$$ returns an `AsyncGPUModelRunnerOutput` instead of blocking on D2H copy.[^15] `sampled_token_ids` stays on device while a non-blocking host copy on a side stream records `async_copy_ready_event`. Before launching step $$t+1$$, `_prepare_input_ids` copies step $$t$$'s GPU-resident `prev_sampled_token_ids` into the `input_ids` slots of requests carried over from step $$t$$, using a map from current to previous batch positions. Zero host sync sits between consecutive forward passes.
 
 ```python
 # Condensed from vllm/v1/engine/core.py (step_with_batch_queue) and
 # vllm/v1/core/sched/async_scheduler.py @ 5df63a7.
 def step_with_batch_queue(self):
-    batch_queue = self.batch_queue  # maxlen == 2 under async scheduling
-    scheduler_output = None
+    batch_queue = self.batch_queue  # maxlen == 2 under async scheduling at PP=1
 
-    # 1. If we have room for another in-flight batch, schedule step t+1 now
-    #    while step t is still executing on the GPU.
-    if len(batch_queue) < self.batch_queue_size:
+    # 1. Schedule step t+1 now and launch it without blocking, while step t
+    #    may still be executing on the GPU.
+    if self.scheduler.has_requests():
         scheduler_output = self.scheduler.schedule()
-        if scheduler_output.total_num_scheduled_tokens > 0:
-            future = self.model_executor.execute_model(
-                scheduler_output, non_block=True
-            )
-            batch_queue.appendleft((future, scheduler_output))
+        exec_future = self.model_executor.execute_model(
+            scheduler_output, non_block=True
+        )
+        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+        future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+        batch_queue.appendleft((future, scheduler_output, exec_future))
+        if len(batch_queue) < self.batch_queue_size:
+            return None  # Room for another batch: don't block yet.
 
-    # 2. If the pipeline is full (2 batches in flight) or no new work was ready,
+    # 2. The pipeline is full (2 batches in flight) or no new work was ready:
     #    wait on the OLDEST in-flight future (step t) and reconcile its outputs.
-    if (
-        len(batch_queue) == self.batch_queue_size
-        or (batch_queue and scheduler_output is None)
-    ):
-        future, finished_sched_out = batch_queue.pop()
-        model_output = future.result()  # Waits on _async_copy_ready_event
-        return self.scheduler.update_from_output(finished_sched_out, model_output)
-    return None
+    future, finished_sched_out, _ = batch_queue.pop()
+    model_output = future.result()  # Waits on async_copy_ready_event
+    return self.scheduler.update_from_output(finished_sched_out, model_output)
 
 
 # Inside AsyncScheduler:
 def _update_after_schedule(self, scheduler_output):
     super()._update_after_schedule(scheduler_output)
-    for req_id, num_toks in scheduler_output.num_scheduled_tokens.items():
-        req = self.requests[req_id]
-        # 3. Only reserve placeholders if this step reaches the end of prompt
-        #    (decode step or final prefill chunk) and will actually sample.
-        if req.num_computed_tokens >= req.num_prompt_tokens:
-            req.num_output_placeholders += 1 + len(req.spec_token_ids)
-            req.spec_token_ids = [-1] * self.num_spec_tokens
+    spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
+    for req_id in scheduler_output.num_scheduled_tokens:
+        request = self.requests[req_id]
+        # 3. Skip requests still mid-prefill. Only a decode step or the final
+        #    prefill chunk will actually sample.
+        if request.is_prefill_chunk:
+            continue
+        cur_num_spec_tokens = len(spec_decode_tokens.get(req_id, ()))
+        request.num_output_placeholders += (
+            self.num_sampled_tokens_per_step + cur_num_spec_tokens
+        )
+        request.spec_token_ids = self._spec_token_placeholders  # [-1] * k
 
 
-def _update_request_with_output(self, request, new_token_ids):
+def _update_request_with_output(self, request, new_token_ids, is_stale=False):
+    new_token_ids, stopped = super()._update_request_with_output(
+        request, new_token_ids
+    )
     # 4. Reconcile real sampled tokens against previously reserved placeholders.
-    if request.discard_latest_async_tokens:
-        request.discard_latest_async_tokens = False
-        return [], True
-    request.num_output_placeholders -= len(new_token_ids)
-    assert request.num_output_placeholders >= 0
-    return super()._update_request_with_output(request, new_token_ids)
+    #    Preemption zeroes the placeholders, so a stale delivery skips this.
+    if not is_stale:
+        request.num_output_placeholders -= len(new_token_ids)
+        assert request.num_output_placeholders >= 0
+    return new_token_ids, stopped
 ```
 
 Optimistic lookahead is clean on the happy path and sharp on every exception path.
 
-**Stop tokens and `max_tokens` incur one ghost step.** If request A hits EOS during step $$t$$, batch $$t+1$$ is already dispatched to the GPU with request A inside it. Request A runs one wasted decode token in step $$t+1$$; when step $$t$$'s output resolves, `AsyncScheduler` finishes request A and frees its blocks, discarding step $$t+1$$'s extra token later. That one-step overshoot is far cheaper than the multi-step ZMQ lag of stop *strings* from [Part 2]({% post_url 2026-11-02-a-requests-life-in-vllm-v1 %}), though finished requests do hold KV blocks one extra step.
+**Stop tokens incur one ghost step.** If request A hits EOS during step $$t$$, batch $$t+1$$ is already dispatched to the GPU with request A inside it. Request A runs one wasted decode token in step $$t+1$$. When step $$t$$'s output resolves, `AsyncScheduler` finishes request A and frees its blocks, discarding step $$t+1$$'s extra token later. That one-step overshoot is far cheaper than the multi-step ZMQ lag of stop *strings* from [Part 2]({% post_url 2026-11-02-a-requests-life-in-vllm-v1 %}), though finished requests do hold KV blocks one extra step. `max_tokens` doesn't pay it. The running loop skips a request whose in-flight step is already certain to reach `max_tokens`.[^6]
 
-**Mid-flight preemption and aborts collide with placeholders.** If step $$t+1$$ preempts request B (or an abort lands on `aborts_queue`) while step $$t$$ is still executing on GPU, step $$t$$'s late-arriving `new_token_ids` must not corrupt the reset state or push `num_output_placeholders` below zero. vLLM tracks `discard_latest_async_tokens` and enforces `assert request.num_output_placeholders >= 0`.[^11] Whenever a chunked-prefill or multimodal streaming path emits tokens on a step where `_update_after_schedule` skipped incrementing placeholders, that assertion kills `EngineCore` with an `EngineDeadError`.
+**Mid-flight preemption and aborts collide with placeholders.** If step $$t+1$$ preempts request B (or an abort lands on `aborts_queue`) while step $$t$$ is still executing on GPU, step $$t$$'s late-arriving `new_token_ids` must not corrupt the reset state or push `num_output_placeholders` below zero. `_preempt_request` zeroes `num_output_placeholders` and marks the request's in-flight tokens as stale (`num_stale_output_tokens`). `update_from_output` later hands those tokens over with `is_stale=True`, which skips the placeholder decrement, and `assert request.num_output_placeholders >= 0` guards every other path.[^13] Outputs for a request that was aborted mid-flight are skipped entirely.
 
 There is also a subtle GPU memory-ordering invariant hiding under mid-flight block reuse. When `schedule()` for step $$t+1$$ preempts request B and calls `kv_cache_manager.free(victim)`, those physical block IDs return to `BlockPool` while step $$t$$'s attention kernels are still reading and writing them on the GPU. Reassigning those blocks to another sequence in step $$t+1$$ is only race-free because every worker enqueues `execute_model(t)` and `execute_model(t+1)` onto the same CUDA compute stream, so step $$t$$'s KV writes strictly complete before step $$t+1$$'s kernels touch the same block addresses. The moment an async offloader or disaggregated `KVConnector` reads those same physical blocks on a *separate* DMA stream, Layer 3 has to delay freeing them until the transfer event completes rather than relying on compute-stream ordering.
 
@@ -537,20 +552,20 @@ All three engines solve the same iteration-level problem, yet they disagree on n
 | Dimension | vLLM 0.32.0 (`AsyncScheduler`) | SGLang 0.5.22 (`Scheduler`) | `nano-vllm` (`Scheduler`) |
 |---|---|---|---|
 | Batching | Unified `token_budget` mixing decodes and prefill chunks by default | Prefill-prioritized (`get_next_batch_to_run`); separate extend/decode by default, mixed opt-in via `--enable-mixed-chunk` | Strict prefill-first; decode runs only when no prefill is admitted |
-| Chunking | Unified under `max_num_batched_tokens` and `long_prefill_token_threshold` | Enabled by default (`--chunked-prefill-size 8192`) via `PrefillAdder` | None; whole prompts only |
-| Queue policy | `FCFS` (default) or `PRIORITY` heap | `fcfs` (default), `lpm` (Longest Prefix Match), `lof`, `dfs-weight`, `random` | `FCFS` deque only |
+| Chunking | Unified under `max_num_batched_tokens` and `long_prefill_token_threshold` | Enabled by default via `PrefillAdder`, with `--chunked-prefill-size` resolved from GPU memory (8192 on H100-class GPUs) | First admitted prompt only, to fit the budget |
+| Queue policy | `FCFS` (default) or `PRIORITY` heap | `fcfs` (default), `lpm` (Longest Prefix Match), `lof`, `dfs-weight`, `random`, `priority`, `routing-key`, `hrrn`, `shortest-prefill-first` | `FCFS` deque only |
 | Preemption | Recompute tail/lowest-priority running victim (`_preempt_request`), prepend to `waiting` | Recompute via `retract_decode` when `check_decode_mem` fails; retracts sorted subset to `waiting_queue` | Recompute tail running victim (`preempt`), `appendleft` to `waiting` |
-| CPU-GPU overlap | `step_with_batch_queue` + `num_output_placeholders`, pipelined over `MessageQueue` at TP > 1 | `event_loop_overlap` with `future_token_ids` and `last_batch`, in-process CUDA streams per rank | Synchronous |
+| CPU-GPU overlap | `step_with_batch_queue` + `num_output_placeholders`, pipelined over `MessageQueue` at TP > 1 | `event_loop_overlap` with `FutureMap` slots (`future_indices`) and `last_batch`, in-process CUDA streams per rank | Synchronous |
 
-Four architectural splits separate vLLM V1 and SGLang 0.5.22.[^14][^15][^16]
+Four architectural splits separate vLLM V1 and SGLang 0.5.22.[^16][^17][^18]
 
-**Mixed batches by default vs. phase separation.** vLLM V1 defaults to Sarathi-Serve everywhere, protecting tail ITL out of the box. SGLang's `get_next_batch_to_run` builds an extend (prefill) batch first through `PrefillAdder` (capped at `--chunked-prefill-size 8192`) and runs decode separately unless `--enable-mixed-chunk` is set.[^14][^15] For short prompts or light traffic, separate decode cycles stay clean for CUDA graphs and skip cross-chunk KV re-reads. Under bursty mixed load, pass `--enable-mixed-chunk` and lower the chunk cap or accept prefill-induced ITL spikes.
+**Mixed batches by default vs. phase separation.** vLLM V1 defaults to Sarathi-Serve everywhere, protecting tail ITL out of the box. SGLang's `get_next_batch_to_run` builds an extend (prefill) batch first through `PrefillAdder`, capped at `--chunked-prefill-size`, and runs decode separately unless `--enable-mixed-chunk` is set.[^16][^17] For short prompts or light traffic, separate decode cycles stay clean for CUDA graphs and skip cross-chunk KV re-reads. Under bursty mixed load, pass `--enable-mixed-chunk` and lower the chunk cap or accept prefill-induced ITL spikes.
 
-**Prefix-aware queue ordering.** vLLM V1 keeps waiting order decoupled from prefix hits (`FCFS` or `PRIORITY`). SGLang offers `lpm` (Longest Prefix Match) in `schedule_policy.py`, sorting `waiting` by match depth inside `RadixCache` before `PrefillAdder` admits requests.[^15] Under competing system prompts or agent trees, `lpm` clusters cache-sharing prompts before LRU eviction clears their radix nodes. Because sorting pays $$O(W)$$ radix lookups and can starve unshared prompts, SGLang still defaults to `fcfs`.
+**Prefix-aware queue ordering.** vLLM V1 keeps waiting order decoupled from prefix hits (`FCFS` or `PRIORITY`). SGLang offers `lpm` (Longest Prefix Match) in `schedule_policy.py`, sorting `waiting` by match depth in the radix tree before `PrefillAdder` admits requests.[^17] Under competing system prompts or agent trees, `lpm` clusters cache-sharing prompts before LRU eviction clears their radix nodes. Sorting pays $$O(W)$$ radix lookups and can starve unshared prompts, and SGLang still defaults to `fcfs`.
 
-**Tail-pop vs. sorted retraction.** vLLM V1 pops victims one at a time from the tail of `running` until `allocate_slots` succeeds. When `check_decode_mem` fails, SGLang's `ScheduleBatch.retract_decode` sorts active decodes by length metrics and retracts a batch of victims to `waiting_queue` in one pass, releasing their slots and resetting prefix state.[^14]
+**Tail-pop vs. sorted retraction.** vLLM V1 pops victims one at a time from the tail of `running` until `allocate_slots` succeeds. When `check_decode_mem` fails, SGLang's `ScheduleBatch.retract_decode` sorts active decodes by length metrics and retracts a batch of victims to `waiting_queue` in one pass, releasing their slots and resetting prefix state.[^16]
 
-**Cross-process vs. in-process overlap.** Connecting back to [Part 1]({% post_url 2026-10-28-anatomy-of-an-llm-serving-engine %}), SGLang's `event_loop_overlap` resolves `future_indices` and `last_batch` inside the worker process using local CUDA events.[^16][^17] At TP >= 2, vLLM's `AsyncScheduler` carries placeholder state in `EngineCore` while `GPUModelRunner` patches `-1` token IDs across `shm_broadcast`. Both hide host scheduling overhead; SGLang stakes correctness on replicated scheduler determinism across ranks, while vLLM pays for an explicit cross-process async protocol.
+**Cross-process vs. in-process overlap.** Connecting back to [Part 1]({% post_url 2026-10-28-anatomy-of-an-llm-serving-engine %}), SGLang's `event_loop_overlap` resolves `future_indices` and `last_batch` inside the worker process using local CUDA events.[^18][^19] At TP >= 2, vLLM's `AsyncScheduler` carries placeholder state in `EngineCore` and ships each `SchedulerOutput` across `shm_broadcast`, while `GPUModelRunner` fills carried-over token IDs on device. Both hide host scheduling overhead; SGLang stakes correctness on replicated scheduler determinism across ranks, while vLLM pays for an explicit cross-process async protocol.
 
 Every decision in Layer 2 bottoms out in one dependency: `get_computed_blocks`, `allocate_slots`, `free`, `PrefillAdder` locking radix nodes, `check_decode_mem`. The scheduler only picks *which* tokens run. Whether two prompts share a block, how hybrid models mix full attention, sliding windows, MLA, and Mamba state in one pool, and which LRU blocks survive preemption live one layer down. [Part 4]({% post_url 2026-12-29-kv-cache-ledger-and-cache-kinds-as-types %}) dissects Layer 3: the KV cache ledger.
 
@@ -558,17 +573,17 @@ Every decision in Layer 2 bottoms out in one dependency: `get_computed_blocks`, 
 
 [^1]: **Yu et al., "Orca: A Distributed Serving System for Transformer-Based Generative Models," OSDI 2022.** Introduces iteration-level scheduling (continuous batching) and selective batching. ([USENIX](https://www.usenix.org/conference/osdi22/presentation/yu))
 
-[^2]: **nano-vllm `Scheduler`, `nanovllm/engine/scheduler.py` @ `bb823b3`.** Minimal prefill-first continuous-batching loop with tail-victim recompute preemption. ([scheduler.py](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/scheduler.py))
+[^2]: **nano-vllm `Scheduler`, `nanovllm/engine/scheduler.py` @ `bb823b3`.** Minimal prefill-first continuous-batching loop that chunks only the first admitted prompt, with tail-victim recompute preemption. ([scheduler.py](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/scheduler.py))
 
 [^3]: **Agrawal et al., "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve," OSDI 2024.** Introduces chunked-prefills, stall-free batching, and the decode-piggybacking roofline analysis. ([arXiv:2403.02310](https://arxiv.org/abs/2403.02310))
 
-[^4]: **NVIDIA, "NVIDIA H100 Tensor Core GPU Datasheet."** Peak dense BF16 (989 TFLOPS), FP8 (1,979 TFLOPS), 3.35 TB/s HBM3 bandwidth, and PCIe Gen5 x16 interconnect specs. ([NVIDIA Datasheet](https://resources.nvidia.com/en-us-tensor-core/nvidia-tensor-core-gpu-datasheet))
+[^4]: **NVIDIA, "H100 Tensor Core GPU" specifications.** H100 SXM lists 1,979 TFLOPS BF16 and 3,958 TFLOPS FP8 with sparsity (989 and 1,979 dense), 3.35 TB/s of memory bandwidth, and PCIe Gen5 at 128 GB/s. ([nvidia.com](https://www.nvidia.com/en-us/data-center/h100/))
 
-[^5]: **vLLM blog, "vLLM V1: A Major Upgrade to vLLM's Core Architecture," 2025-01-27.** Describes the unified V1 scheduler eliminating separate prefill/decode modes, default chunked prefill, zero-overhead prefix caching, and recompute preemption. ([blog.vllm.ai](https://blog.vllm.ai/2025/01/27/v1-alpha-release.html))
+[^5]: **vLLM blog, "vLLM V1: A Major Upgrade to vLLM's Core Architecture," 2025-01-27.** Describes the unified V1 scheduler that removes the prefill and decode phase distinction, chunked-prefill scheduling under a token budget, near-zero-overhead prefix caching enabled by default, and worker-side request state with per-step diffs. ([vllm.ai](https://vllm.ai/blog/2025-01-27-v1-alpha-release))
 
-[^6]: **vLLM V1 `Scheduler`, `vllm/v1/core/sched/scheduler.py` @ `5df63a7`.** Unified `token_budget` loop, running-first and waiting-second phases, `long_prefill_token_threshold`, `_preempt_request`, and the `not preempted_reqs` admission guard. ([scheduler.py](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py))
+[^6]: **vLLM V1 `Scheduler`, `vllm/v1/core/sched/scheduler.py` @ `5df63a7`.** Unified `token_budget` loop, running-first and waiting-second phases, `long_prefill_token_threshold`, inline victim selection and `_preempt_request`, the `not preempted_reqs` admission guard, and the async `max_tokens` skip. `KVCacheManager.get_computed_blocks` caps a prefix hit at `num_tokens - 1`. ([scheduler.py](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/scheduler.py), [kv_cache_manager.py#L289](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/kv_cache_manager.py#L289))
 
-[^7]: **vLLM `SchedulerConfig`, `vllm/config/scheduler.py` @ `5df63a7`.** Defines `DEFAULT_MAX_NUM_BATCHED_TOKENS`, `DEFAULT_MAX_NUM_SEQS`, `max_num_partial_prefills`, `max_long_partial_prefills`, and `long_prefill_token_threshold`. ([scheduler.py](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/scheduler.py))
+[^7]: **vLLM `SchedulerConfig`, `vllm/config/scheduler.py`, and `EngineArgs` defaults @ `5df63a7`.** Defines `DEFAULT_MAX_NUM_BATCHED_TOKENS`, `DEFAULT_MAX_NUM_SEQS`, `long_prefill_token_threshold` (default `0`), and `long_prefill_token_threshold_adaptive`, and raises `ValueError` when `max_num_batched_tokens < max_num_seqs`. `EngineArgs` sets the API-server defaults on H100-class GPUs to 8192 tokens and 1024 sequences. ([scheduler.py](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/scheduler.py), [scheduler.py#L328](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/scheduler.py#L328), [arg_utils.py#L2934](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/engine/arg_utils.py#L2934))
 
 [^8]: **vLLM V1 request queues, `vllm/v1/core/sched/request_queue.py` @ `5df63a7`.** `FCFSRequestQueue` (`collections.deque` with `prepend_request`) and `PriorityRequestQueue` (`heapq` ordered by priority and arrival time). ([request_queue.py](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/request_queue.py))
 
@@ -576,20 +591,24 @@ Every decision in Layer 2 bottoms out in one dependency: `get_computed_blocks`, 
 
 [^10]: **Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention," SOSP 2023.** Original formulation of paged KV blocks and the V0 swap vs. recompute preemption trade-off. ([arXiv:2309.06180](https://arxiv.org/abs/2309.06180))
 
-[^11]: **vLLM V1 `AsyncScheduler`, `vllm/v1/core/sched/async_scheduler.py` @ `5df63a7`.** Placeholder lookahead (`num_output_placeholders`, `-1` placeholder IDs) in `_update_after_schedule` and reconciliation in `_update_request_with_output`. ([async_scheduler.py](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/async_scheduler.py))
+[^11]: **vLLM V0 scheduler, `vllm/core/scheduler.py` @ v0.6.6 (`f49777b`).** `_preempt` defaults to recompute for single-sequence groups and swaps multi-sequence groups. `_swap_out` raises `RuntimeError` when CPU swap space runs out, with a `FIXME` noting it aborts the whole engine. ([_preempt](https://github.com/vllm-project/vllm/blob/f49777ba62b4926d0f8c100ab06edb03c5c10098/vllm/core/scheduler.py#L1530), [_swap_out](https://github.com/vllm-project/vllm/blob/f49777ba62b4926d0f8c100ab06edb03c5c10098/vllm/core/scheduler.py#L1600))
 
-[^12]: **vLLM `EngineCore.step_with_batch_queue` and `max_concurrent_batches`.** Keeps up to two batches in flight under async scheduling (`vllm/v1/engine/core.py` and `vllm/config/vllm.py` @ `5df63a7`). ([core.py#L698](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/engine/core.py#L698), [vllm.py#L577](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/vllm.py#L577), [vllm.py#L1585](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/vllm.py#L1585))
+[^12]: **vLLM design docs, "Metrics," `docs/design/metrics.md` @ `5df63a7`.** Notes that swapped preemption is not used in V1 and that the `--swap-space` flag has been removed. ([metrics.md#L529](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/docs/design/metrics.md#L529))
 
-[^13]: **vLLM `GPUModelRunner`, `vllm/v1/worker/gpu_model_runner.py` @ `5df63a7`.** Asynchronous `AsyncGPUModelRunnerOutput`, non-blocking D2H copy with `_async_copy_ready_event`, and on-device placeholder patching for `input_ids`. ([gpu_model_runner.py](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu_model_runner.py))
+[^13]: **vLLM V1 `AsyncScheduler`, `vllm/v1/core/sched/async_scheduler.py` @ `5df63a7`.** Placeholder lookahead (`num_output_placeholders`, `-1` placeholder IDs) in `_update_after_schedule` and stale-aware reconciliation in `_update_request_with_output`. ([async_scheduler.py](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/sched/async_scheduler.py))
 
-[^14]: **SGLang `ScheduleBatch` and `retract_decode`, `python/sglang/srt/managers/schedule_batch.py` @ `baa9bef`.** Batch state, `check_decode_mem`, and sorted decode retraction back to the waiting queue. ([schedule_batch.py](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/schedule_batch.py))
+[^14]: **vLLM `EngineCore.step_with_batch_queue` and `max_concurrent_batches`.** Keeps up to two batches in flight under async scheduling at PP=1 (`vllm/v1/engine/core.py` and `vllm/config/vllm.py` @ `5df63a7`). ([core.py#L698](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/engine/core.py#L698), [vllm.py#L577](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/vllm.py#L577), [vllm.py#L1585](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/vllm.py#L1585))
 
-[^15]: **SGLang `PrefillAdder` and scheduling policies, `python/sglang/srt/managers/schedule_policy.py` @ `baa9bef`.** Chunked prefill admission control, `fcfs` vs. `lpm` (Longest Prefix Match) queue ordering, and RadixCache prefix locking. ([schedule_policy.py](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/schedule_policy.py))
+[^15]: **vLLM `GPUModelRunner`, `vllm/v1/worker/gpu_model_runner.py` @ `5df63a7`.** Asynchronous `AsyncGPUModelRunnerOutput` with a non-blocking D2H copy that records `async_copy_ready_event`, and `_prepare_input_ids` copying `prev_sampled_token_ids` into `input_ids` on device. ([gpu_model_runner.py#L269](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu_model_runner.py#L269), [gpu_model_runner.py#L1736](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/gpu_model_runner.py#L1736))
 
-[^16]: **SGLang `Scheduler.event_loop_overlap`, `python/sglang/srt/managers/scheduler.py` @ `baa9bef`.** In-process CPU-GPU overlap loop using `last_batch`, `future_token_ids`, and `get_next_batch_to_run`. ([scheduler.py#L1975](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/scheduler.py#L1975))
+[^16]: **SGLang `ScheduleBatch` and `retract_decode`, `python/sglang/srt/managers/schedule_batch.py` @ `baa9bef`.** Batch state, `check_decode_mem`, and sorted decode retraction back to the waiting queue. ([schedule_batch.py](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/schedule_batch.py))
 
-[^17]: **LMSYS blog, "SGLang v0.4: Zero-Overhead Batch Scheduler, Cache-Aware Load Balancer, Faster Structured Outputs," 2024-12-04.** Design and motivation of SGLang's one-batch-ahead overlap scheduler. ([lmsys.org](https://lmsys.org/blog/2024-12-04-sglang-v0-4/))
+[^17]: **SGLang `PrefillAdder` and scheduling policies, `python/sglang/srt/managers/schedule_policy.py` @ `baa9bef`.** Chunked prefill admission control, `fcfs` vs. `lpm` (Longest Prefix Match) queue ordering, and radix-tree prefix locking. The `--schedule-policy` choices and the GPU-memory-dependent `--chunked-prefill-size` default live in the argument groups. ([schedule_policy.py](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/schedule_policy.py), [fields/schedule.py#L82](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/arg_groups/fields/schedule.py#L82), [memory_hook.py#L89](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/arg_groups/memory_hook.py#L89))
+
+[^18]: **SGLang `Scheduler.event_loop_overlap`, `python/sglang/srt/managers/scheduler.py` @ `baa9bef`.** In-process CPU-GPU overlap loop using `last_batch`, `FutureMap` slots addressed by `future_indices`, and `get_next_batch_to_run`. ([scheduler.py#L1975](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/scheduler.py#L1975), [overlap_utils.py#L255](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/overlap_utils.py#L255))
+
+[^19]: **LMSYS blog, "SGLang v0.4: Zero-Overhead Batch Scheduler, Cache-Aware Load Balancer, Faster Structured Outputs," 2024-12-04.** Design and motivation of SGLang's one-batch-ahead overlap scheduler. ([lmsys.org](https://lmsys.org/blog/2024-12-04-sglang-v0-4/))
 
 ---
 
-*Disclaimer: Researched and drafted with AI assistance (Gemini 4 Neon). Direction, technical judgment, and final edits are mine; every claim is traceable to the sources cited above.*
+*Disclaimer: Researched and drafted with AI assistance (Gemini 4 Neon, Claude Opus 5.5). Direction, technical judgment, and final edits are mine; every claim is traceable to the sources cited above.*
