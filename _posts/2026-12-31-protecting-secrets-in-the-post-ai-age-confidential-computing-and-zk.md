@@ -17,7 +17,7 @@ Wire an LLM agent into Ghidra or Binary Ninja over a Model Context Protocol harn
 
 Stop treating a stripped ELF or Mach-O binary as a vault. Once cleartext machine code or plaintext model weights land on hardware controlled by a competitor, assume they will be read.
 
-That leaves exactly two defense layers. Either remove cleartext code, weights, and execution state from untrusted machines entirely using hardware or cryptographic trust boundaries (this post), or harden the native binary through compiler obfuscation when offline operation, latency, or product constraints force execution onto untrusted client silicon (Part 2, [Compiler Obfuscation Against AI Reverse Engineering]({% post_url 2026-12-31-compiler-obfuscation-against-ai-reverse-engineering %})).
+That leaves exactly two defense layers. Either remove cleartext code, weights, and execution state from untrusted machines entirely using hardware or cryptographic trust boundaries (this post), or harden the native binary through compiler obfuscation when offline operation, latency, or product constraints force execution onto untrusted client silicon (the subject of a follow-up post).
 
 The three major encrypted-execution paradigms sit on completely different trust assumptions and cost curves:
 
@@ -309,7 +309,7 @@ Four engineering rules govern production deployments:
 3. **Quarantine FHE and MPC to tiny, high-margin kernels.** If contracts forbid trusting silicon vendors or single cloud operators, isolate the minimal sensitive predicate (a watchlist lookup, a threshold signature, a 20-feature tabular scorer) and run only that kernel under TFHE, CKKS, or 2PC.
 4. **Confront the one boundary none of these solve: untrusted client silicon.** If you ship a desktop CAD geometry kernel, an offline automotive perception stack, a game anti-cheat module, or an embedded DSP codec where offline execution and microsecond latency force native binaries onto customer hardware, physical interposers break client TEEs, ZKPs require keeping witnesses off the device, FHE cannot ship keys alongside ciphertexts, and cryptographic $$i\mathcal{O}$$ has not run beyond toy programs.
 
-When native code must execute on silicon your adversary owns, the compiler is your last line of defense. In Part 2, [Compiler Obfuscation Against AI Reverse Engineering]({% post_url 2026-12-31-compiler-obfuscation-against-ai-reverse-engineering %}), we drop into LLVM IR, machine code, and agentic decompiler benchmarks to separate obfuscation passes that survive LLM reverse engineering from classics that fold in seconds.
+When native code must execute on silicon your adversary owns, the compiler is your last line of defense. A follow-up post covers that layer: obfuscation passes in LLVM IR and machine code, measured against agentic decompilers.
 
 ---
 
