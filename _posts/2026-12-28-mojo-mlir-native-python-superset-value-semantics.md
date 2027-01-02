@@ -9,15 +9,15 @@ math: true
 
 {% include katex.html %}
 
-When Modular unveiled Mojo in 2023, the pitch fit into eight words: an MLIR-native Python superset with value semantics. For three years, compiler engineers had to evaluate that claim from outside a closed binary. We watched fast kernels come out the bottom while debating whether any single language could survive the tension between those three promises.
+Compress the pitch Modular made for Mojo in 2023 into one line and you get this post's title: an MLIR-native Python superset with value semantics. For three years, compiler engineers had to evaluate that pitch from outside a closed compiler. We watched fast kernels come out the bottom while debating whether any single language could survive the tension between those three promises.
 
-That black box opened in August 2026. Mojo 1.0 shipped on August 11, 2026 alongside Modular 26.5, establishing source stability for core language and kernel APIs.[^1] One week later, on August 18 at ModCon, Modular open-sourced the compiler, runtime, LSP server, debugger, and toolchain under Apache 2.0 with LLVM exceptions in `modular/modular`.[^2] [^3] You can now open `Mojo/lib/` and read the dialects, the elaborator, and the compile-time bytecode interpreter yourself.
+That black box opened in August 2026. Mojo 1.0 shipped on August 11, 2026 alongside Modular 26.5. Most core language features are now stable, and the standard library has started marking a deliberately small set of APIs as stable.[^1] One week later, on August 18 at ModCon, Modular open-sourced the compiler and toolchain under Apache 2.0 with LLVM exceptions in `modular/modular`.[^2] [^3] You can now open `Mojo/lib/` and read the dialects, the elaborator, and the compile-time bytecode interpreter yourself. Every snippet below targets the current release, Mojo 1.3.0 with MAX 26.8 (December 17, 2026).
 
 Reading the actual compiler splits the original slogan into three different verdicts:
 
-1. **"MLIR-native"** is more radical than most engineers assumed. Mojo did not bolt an MLIR backend onto a C++ AST. Its canonical parametric IR, its compile-time interpreter, and even the definitions of `Int` and `SIMD` in `Mojo/stdlib/` are built directly out of MLIR operations, types, and attributes.
+1. **"MLIR-native"** is more radical than most engineers assumed. Mojo did not bolt an MLIR backend onto a C++ AST. Its canonical parametric IR, its compile-time interpreter, and even the definition of `SIMD` in `Mojo/stdlib/` (and therefore `Int`, now an alias for `Scalar[DType.int]`) are built directly out of MLIR operations, types, and attributes.
 2. **"Value semantics"** grew into a genuinely distinct lifecycle model: static `struct`s with no `class` hierarchy, symbolic `Origin` tracking, linear types (`not Deinitable`), and As-Soon-As-Possible (ASAP) destruction that breaks C++ and Rust lexical-scope RAII habits on purpose.
-3. **"Python superset"** lost its collision with CPython's `PyObject*` ABI, dynamic monkey-patching, and reference counting. Modular dropped the strict superset goal, retired `fn` in favor of unified `def`, replaced `alias` with `comptime`, and moved CPython compatibility to explicit FFI boundaries.
+3. **"Python superset"** lost its collision with CPython's `PyObject*` ABI, dynamic monkey-patching, and reference counting. Modular's roadmap now says Mojo may or may not become a full superset and parks dynamic classes in a not-started Phase 3. Modular also retired `fn` in favor of unified `def`, replaced `alias` with `comptime`, and moved CPython compatibility to explicit interop boundaries.
 
 And once you put Mojo's GPU stack next to PyTorch (`torch.compile` plus Triton), JAX/XLA (Pallas and Mosaic), and CUDA, you hit the deeper question from [Types Without Places, Places Without Types]({% post_url 2026-11-04-types-without-places %}): does Mojo's `AddressSpace`-typed pointer solve heterogeneous placement, or does it stop at the same multi-GPU wall as SYCL and Kokkos?
 
@@ -25,12 +25,12 @@ And once you put Mojo's GPU stack next to PyTorch (`torch.compile` plus Triton),
 
 Most ML stacks that advertise MLIR hide it behind a thick front-end wall. In PyTorch, [TorchDynamo]({% post_url 2026-07-22-how-torch-compile-works %}) intercepts CPython frames through PEP 523, walks bytecode symbolically to emit an FX graph, and passes subgraphs to TorchInductor, which writes [Triton]({% post_url 2026-07-21-triton-compiler-deep-dive %}) Python code that gets re-parsed into Triton's MLIR dialect. In JAX, Python traces abstract values into a jaxpr, lowers to StableHLO, and for custom kernels stuffs serialized [Pallas]({% post_url 2026-07-24-pallas-mosaic-triton %}) Triton or Mosaic MLIR bytecode inside `stablehlo.custom_call`. MLIR only enters after a Python runtime or a separate front-end IR has already decided what the program means.
 
-Mojo removes that wall. As I covered in [A tour of MLIR: The Dialect Stack Everyone Depends On]({% post_url 2026-06-23-mlir-dialect-stack-for-ml %}), MLIR is an IR construction kit where dialects at multiple altitudes coexist inside one module. Modular took that literally and built the Mojo compiler itself (historically named KGEN, for Kernel Generator) directly as a dialect stack inside `Mojo/lib/`, documented in `MojoCompilerWalkthrough.md`:[^4]
+Mojo removes that wall. As I covered in [A tour of MLIR: The Dialect Stack Everyone Depends On]({% post_url 2026-06-23-mlir-dialect-stack-for-ml %}), MLIR is an IR construction kit where dialects at multiple altitudes coexist inside one module. Modular took that literally and built the Mojo compiler itself (KGEN, for "Kernel Generator") directly as a dialect stack inside `Mojo/lib/`, documented in `MojoCompilerWalkthrough.md`:[^4]
 
-- **`MojoParser` to `LITDialect` (`lit`):** Parsing and initial type checking emit `lit`, a source-level MLIR dialect (`lit.fn`, `lit.call`, `lit.ref`). No separate C++ middle-end AST survives past this stage.
+- **`MojoParser` to `LITDialect` (`lit`):** Parsing and initial type checking emit `lit`, a source-level MLIR dialect (`lit.fn`, `lit.call`, `lit.ref.load`, and the `!lit.ref<T, origin>` reference type). Mojo has no traditional AST: the parser emits `lit` operations directly.
 - **`LowerLIT` to `kgen`, `pop`, and `hlcf`:** `LowerLIT` converts `lit` into Mojo's canonical parametric IR. `KGENDialect` (`kgen`) encodes parametric generators, struct templates, and compile-time constants (`kgen.generator`, `kgen.struct.generator`, `kgen.param.constant`). `POPDialect` (`pop`, Parametric Operations) provides parametric scalar, SIMD, and memory instructions. `HLCFDialect` (`hlcf`, High-Level Control Flow) keeps structured loops and conditionals intact before CFG flattening.
 - **`Elaborator` plus `Interpreter`:** Monomorphization happens directly on MLIR, not on a front-end AST. The Elaborator substitutes concrete compile-time arguments into `kgen.generator` ops, invokes an internal IR bytecode interpreter for compile-time expressions, checks static constraints, and emits concrete `kgen.func` and `kgen.struct.instance` ops.
-- **`KGENToLLVM` and target lowering:** Once parameters are concrete and `hlcf` flattens to basic blocks, `KGENToLLVM` lowers `kgen` and `pop` into upstream `index`, `llvm` (CPU), `nvvm` (NVIDIA PTX/cubin), `rocdl` (AMD AMDGPU/HIP), or Apple's Metal backend (`AppleMetalFamily`).
+- **`KGENToLLVM` and target lowering:** Once parameters are concrete, the `LowerKGENToLLVM`, `LowerPOPToLLVM`, and `LowerControlFlow` passes lower `kgen`, `pop`, and `hlcf` into the upstream `llvm` dialect. Upstream `index`, `nvvm` (NVIDIA PTX/cubin), and `rocdl` (AMD AMDGPU/HIP) operations can appear anywhere in that flow, and Apple GPUs are reached through MAX's Metal targets (described by `AppleMetalFamily`).
 
 ```mermaid
 flowchart TB
@@ -40,7 +40,7 @@ flowchart TB
     end
 
     subgraph MOJOC["Mojo Compiler (Mojo/lib/ in modular/modular)"]
-        LIT["LITDialect (lit.fn, lit.call, lit.ref)"]
+        LIT["LITDialect (lit.fn, lit.call, lit.ref.load)"]
         PAR["Parametric IR: kgen.generator + pop + hlcf"]
         ELAB["Elaborator: Monomorphization and Constraints"]
         INTERP["KGEN Bytecode Interpreter (Emulated Heap + MLIR Folds)"]
@@ -48,16 +48,17 @@ flowchart TB
     end
 
     subgraph MAXC["MAX Graph Compiler (GraphCompiler/)"]
-        RMO["rmo (Relaxed MO: symbolic shape checks)"]
-        MO["mo (Modular Operators: strict RISC graph IR)"]
-        MOGG["mogg + mgp (Generators and Primitives)"]
+        RMO["rmo (Relaxed Modular Operations: any shapes)"]
+        MO["mo (Modular Operations: strongly typed graph IR)"]
+        MAP["map (Modular Access Primitives: fusion)"]
+        MOGG["mogg + mgp (codegen and glue primitives)"]
     end
 
     subgraph TGT["Upstream MLIR and Hardware Backends"]
         LLVM["llvm dialect: x86_64 / Arm64 CPU"]
         NVVM["nvvm dialect: PTX / cubin (Hopper, Blackwell)"]
         ROCDL["rocdl dialect: AMDGPU / HIP (MI300X, MI355X)"]
-        METAL["AppleMetalFamily: Metal (M1 to M4)"]
+        METAL["Metal targets: Apple M1 to M6"]
     end
 
     MOJO -->|"MojoParser"| LIT
@@ -68,8 +69,9 @@ flowchart TB
 
     MAXG --> RMO
     RMO --> MO
-    MO --> MOGG
-    MOGG -->|"Calls @compiler.register Mojo kernels"| ELAB
+    MO --> MAP
+    MAP --> MOGG
+    MOGG -->|"Calls @extensibility.register Mojo kernels"| ELAB
 
     CONC -->|"KGENToLLVM"| LLVM
     CONC -->|"KGENToLLVM"| NVVM
@@ -81,11 +83,11 @@ The bidirectional loop between `Elaborator` and `KGEN Bytecode Interpreter` is w
 
 In C++, templates form an accidental functional language trapped on the front-end AST. Computing a swizzled tensor layout table at compile time means fighting `constexpr` allocation rules, unreadable SFINAE errors, and slow template instantiation caches. Mojo puts symbolic parameters, target descriptors, and parametric types straight into MLIR attributes on `kgen` operations. When the Elaborator needs a compile-time value, the KGEN interpreter compiles parametric Mojo code into bytecode and runs it inside an emulated virtual memory model (complete with an emulated stack and heap so cross-compilation stays safe and deterministic), combining execution with MLIR fold hooks before materializing the final constants directly into IR attributes.[^5] [^6]
 
-The standard library proves how far this goes. In C or Rust, `int32_t` and `i32` are baked into compiler switches. In Mojo, `Int`, `SIMD[dtype, width]`, and `Pointer` are ordinary structs in `Mojo/stdlib/` written with three low-level MLIR hooks: `__mlir_type`, `__mlir_op`, and `__mlir_attr`. Nothing in `MojoParser` has special knowledge of AVX-512 vectors or Blackwell tensor cores. User code and standard library code sit on the exact same MLIR substrate.
+The standard library proves how far this goes. In C or Rust, `int32_t` and `i32` are baked into compiler switches. In Mojo, `SIMD[dtype, width]` and `Pointer` are ordinary structs in `Mojo/stdlib/std/`, and since 1.0 `Int` is just `comptime Int = Scalar[DType.int]`. They are written with three low-level MLIR hooks: `__mlir_type`, `__mlir_op`, and `__mlir_attr`. Nothing in `MojoParser` has special knowledge of AVX-512 vectors or Blackwell tensor cores. User code and standard library code sit on the exact same MLIR substrate.
 
-If you are reading older Mojo examples from 2024 beside late-2026 code, watch for one major syntax cleanup. Early Mojo spelled compile-time bindings `alias`, compile-time control flow `@parameter if` and `@parameter for`, and strict functions `fn`. Between Mojo 1.0 and 1.1 (August and September 2026), Modular deprecated and removed both `fn` and `alias`, unifying all functions on `def` and renaming compile-time bindings and control flow to `comptime` (`comptime X = ...`, `comptime if`, `comptime for`).[^7] The elaborator underneath stayed the same; the syntax stopped disguising compile-time evaluation as type aliasing.
+If you are reading older Mojo examples from 2024 beside late-2026 code, watch for one major syntax cleanup. Early Mojo spelled compile-time bindings `alias`, compile-time control flow `@parameter if` and `@parameter for`, and strict functions `fn`. The cleanup took most of a year. Mojo 0.25.7 (November 2025) added `comptime` as a synonym for `alias`, and 0.26.1 (January 2026) started warning on `alias`. Mojo 0.26.2 (March 2026) gave `def` the semantics of `fn`, deprecated `fn`, and replaced `@parameter if` and `@parameter for` with `comptime if` and `comptime for`. `fn` became an error in 1.0.0b2 (June 2026), and Mojo 1.1 (September 17, 2026) removed `fn` and `alias` outright.[^7] The elaborator underneath stayed the same. The syntax stopped disguising compile-time evaluation as type aliasing.
 
-Here is how compile-time specialization and a raw MLIR intrinsic look in Mojo 1.0+:
+Here is how compile-time specialization and a raw MLIR operation look in Mojo 1.3:
 
 ```mojo
 # 1. Square-bracket parameters live in MLIR attributes on a kgen.generator op.
@@ -95,8 +97,8 @@ def affine_relu[
     width: Int,
     unroll_factor: Int = 4,
 ](
-    dst: Pointer[mut=True, Scalar[dtype], _],
-    src: Pointer[mut=False, Scalar[dtype], _],
+    dst: MutPointer[Scalar[dtype], _],
+    src: ImmPointer[Scalar[dtype], _],
     n: Int,
     scale: Scalar[dtype],
     bias: Scalar[dtype],
@@ -110,26 +112,29 @@ def affine_relu[
         #    exposing independent vector FMA chains to the backend scheduler.
         comptime for u in range(unroll_factor):
             var offset = i + u * width
-            var x = src.load[width=width](offset)
+            var x = src.unsafe_load[width=width](offset)
             var y = x.fma(scale, bias)
-            var zero = SIMD[dtype, width](0)
-            dst.store(offset, y.max(zero))
+            dst.unsafe_store(offset, max(y, SIMD[dtype, width](0)))
         i += step
 
     # 4. Scalar cleanup tail keeps the hot SIMD loop branch-free.
     while i < n:
-        var y = src[i] * scale + bias
-        dst[i] = y if y > 0 else Scalar[dtype](0)
+        var y = src.unsafe_offset(i)[] * scale + bias
+        dst.unsafe_offset(i)[] = max(y, Scalar[dtype](0))
         i += 1
 
 
 # 5. Stdlib primitives wrap MLIR operations directly with zero parser magic.
-@always_inline
-def bit_add_i32(a: __mlir_type.i32, b: __mlir_type.i32) -> __mlir_type.i32:
-    return __mlir_op.`pop.add`(a, b)
+#    This is `SIMD.__add__` from Mojo/stdlib/std/simd.mojo in 1.3 (docstring omitted).
+@always_inline("builtin")
+def __add__(self, rhs: Self) -> Self:
+    comptime assert Self.dtype.is_numeric(), "the SIMD type must be numeric"
+    return Self(
+        mlir_value=__mlir_op.`pop.add`(self._mlir_value, rhs._mlir_value)
+    )
 ```
 
-Before and after the Elaborator processes a call like `affine_relu[DType.float32, 8, 2](...)`, the lowering boundary inside `Mojo/lib/Elaborator/` follows this conceptual `kgen`/`pop` shape (illustrative IR simplified from `MojoCompilerWalkthrough.md`):[^4]
+Before and after the Elaborator processes a call like `affine_relu[DType.float32, 8, 2](...)`, the lowering boundary inside `Mojo/lib/Elaborator/` follows this conceptual `kgen`/`pop` shape. The IR below is my illustration, not compiler output. It follows the walkthrough's own `kgen.generator @add<rhs>` to `kgen.func @"add<42>"` example:[^4]
 
 ```mlir
 // 1. Pre-elaboration: symbolic parameters sit in attributes on kgen.generator.
@@ -155,33 +160,34 @@ Suppose a GEMM kernel exposes $$p$$ compile-time tuning parameters (element type
 
 $$K_{\text{total}} = \prod_{i=1}^{p} k_i$$
 
-Take 2 data types, 4 choices of $$B_M$$, 4 choices of $$B_N$$, 3 choices of $$B_K$$, 3 pipeline depths, and 4 epilogues. That is $$2 \times 4 \times 4 \times 3 \times 3 \times 4 = 1{,}152$$ specialized GPU binaries compiled ahead of time. Triton hides that cost behind lazy runtime JIT caching for whatever shapes a process actually invokes. In an ahead-of-time Mojo library or MAX Execution Format (`MEF`) bundle, sloppy `comptime` parameterization turns incremental builds into multi-minute stalls and swells binary size. Keep hot inner-loop invariants (`dtype`, SIMD width, shared-memory tile geometry, target hardware) inside `[...]` and keep cold dispatch knobs as runtime arguments.
+Take 2 data types, 4 choices of $$B_M$$, 4 choices of $$B_N$$, 3 choices of $$B_K$$, 3 pipeline depths, and 4 epilogues. That is $$2 \times 4 \times 4 \times 3 \times 3 \times 4 = 1{,}152$$ specialized GPU binaries compiled ahead of time. Triton hides that cost behind lazy runtime JIT caching for whatever shapes a process actually invokes. In an ahead-of-time Mojo library or a Modular Executable Format (`MEF`) file,[^3] sloppy `comptime` parameterization turns incremental builds into multi-minute stalls and swells binary size. Keep hot inner-loop invariants (`dtype`, SIMD width, shared-memory tile geometry, target hardware) inside `[...]` and keep cold dispatch knobs as runtime arguments.
 
 ## Value Semantics, Origins, and Why ASAP Destruction Breaks Your C++ and Rust Instincts
 
 Tell a C++ or Rust engineer that a language has "value semantics with ownership," and they will assume lexical-scope RAII: stack-allocated structs, move semantics, zero garbage collection, and destructors firing in reverse declaration order at the closing brace `}`.
 
-Mojo violates that expectation intentionally. Bring C++ or Rust RAII habits into Mojo without reading the lifecycle rules, and you will ship race conditions and use-after-free bugs immediately.
+Mojo violates that expectation intentionally. Bring C++ or Rust RAII habits into Mojo without reading the lifecycle rules, and you can ship race conditions and use-after-free bugs that no compiler error flags.
 
 Start with types. Mojo provides `struct` and deliberately omits Python `class`es. Every `struct` has a static field layout fixed at compile time, no `__dict__`, no inheritance hierarchy, and no hidden heap box. Small self-contained structs conforming to `TrivialRegisterPassable` (which replaced `@register_passable("trivial")`) live directly in registers. Polymorphism uses `trait`s and compile-time parameterization rather than runtime vtables.
 
 ### Argument conventions and ownership transfer
 
-Function parameters use five explicit ownership conventions:[^8]
+Function parameters use six explicit argument conventions:[^8]
 
-- **`read`** (default, formerly `borrowed`): immutable borrowed reference; caller keeps ownership, zero copy.
+- **`imm`** (default): immutable reference; caller keeps ownership, zero copy. Older code spells it `borrowed` and later `read`. Mojo 1.0 renamed it `imm`, and `read` has been an error since 1.1.[^7]
 - **`mut`** (formerly `inout`): exclusive mutable reference; callee mutates in place while caller keeps ownership.
 - **`var`** (formerly `owned`): transfers ownership into the callee, which now destroys the value.
+- **`ref`**: a reference whose mutability follows the caller's argument, parametric over its origin.
 - **`out`**: binds an uninitialized slot for constructors (`def __init__(out self, ...)`).
 - **`deinit`**: consumes and tears down an initialized value, used by `__deinit__(deinit self)` and named explicit destructors.
 
-Call sites mark ownership moves explicitly with the postfix transfer sigil `^`. Heavy types (`List`, `Dict`, GPU device buffers) implement `Movable` and `Copyable`, not `ImplicitlyCopyable`. You cannot accidentally deep-copy a 512 MiB buffer on a function call: you either transfer ownership with `consume(buf^)` (ending `buf` in the caller) or call `buf.copy()` explicitly.
+Call sites mark ownership moves explicitly with the postfix transfer sigil `^`. Heavy collections (`List`, `Dict`) conform to `Movable` and `Copyable`, not `ImplicitlyCopyable`. You cannot accidentally deep-copy a 512 MiB list on a function call: you either transfer ownership with `consume(buf^)` (ending `buf` in the caller) or call `buf.copy()` explicitly. The GPU `DeviceBuffer` does conform to `ImplicitlyCopyable`, but a copy shares one reference-counted device allocation (the buffer holds an `ArcPointer`) rather than duplicating device memory.
 
 ### Symbolic `Origin` tracking
 
-Instead of Rust's explicit lifetime parameters (`<'a, 'b>`), Mojo tracks reference validity with **origins** (renamed from lifetimes in Mojo 24.6 to emphasize provenance).[^9] Every reference (`ref`), `Span`, and `Pointer` carries a compile-time `Origin[mut=mut]` parameter (`MutOrigin` or `ImmutOrigin`).[^9] [^10] Symbolically, an origin tells the compiler's lifetime checker two facts: which variable owns the backing storage, and whether mutation is allowed. `origin_of(x)` binds a view directly to an owner, origin unions merge conditional branches, and `MutUntrackedOrigin` explicitly marks raw unmanaged allocations.
+Instead of Rust's explicit lifetime parameters (`<'a, 'b>`), Mojo tracks reference validity with **origins** (renamed from lifetimes in Mojo 24.6 to emphasize provenance).[^9] Every reference (`ref`), `Span`, and `Pointer` carries a compile-time `Origin[mut=mut]` parameter (`MutOrigin` or `ImmOrigin`; 1.1 removed the old `ImmutOrigin` spelling).[^9] [^10] Symbolically, an origin tells the compiler's lifetime checker two facts: which variable owns the backing storage, and whether mutation is allowed. `origin_of(x)` binds a view directly to an owner, origin unions merge conditional branches, and a cast to `MutUnsafeUntrackedOrigin` (named `MutUntrackedOrigin` before 1.3) cuts a pointer loose from its owner.
 
-Look at the unified `Pointer` struct in modern Mojo (with `UnsafePointer` retained as a backward-compatible alias):[^10]
+Look at the `Pointer` struct in Mojo 1.3. Mojo 1.0 unified `Pointer` and `UnsafePointer`, and 1.3 removed the deprecated `UnsafePointer` alias:[^7] [^10]
 
 ```mojo
 struct Pointer[
@@ -190,7 +196,7 @@ struct Pointer[
     T: AnyType,
     origin: Origin[mut=mut],
     *,
-    address_space: AddressSpace = AddressSpace.GENERIC,
+    address_space: AddressSpace = .generic,
 ]:
     ...
 ```
@@ -201,7 +207,7 @@ Mutability (`mut: Bool`), pointee type (`T`), provenance (`origin`), and hardwar
 
 This is the sharpest behavioral break from C++ and Rust.
 
-In C++ and Rust, destructors wait for the closing `}` of the enclosing lexical block. In Mojo, the lifetime checker runs dataflow liveness analysis and enforces an **As-Soon-As-Possible (ASAP) destruction policy**: `__deinit__(deinit self)` fires immediately after a variable's exact last use, even field-by-field inside a struct.[^11]
+In C++ and Rust, destructors wait for the closing `}` of the enclosing lexical block. In Mojo, the lifetime checker runs dataflow liveness analysis and enforces an **As-Soon-As-Possible (ASAP) destruction policy**: `__deinit__(deinit self)` fires immediately after a variable's exact last use, and struct fields follow the same rule inside `__deinit__()`.[^11]
 
 On memory-heavy host pipelines, that policy buys a real win with zero boilerplate. Consider a function running a linear chain of $$k$$ tensor stages in one lexical scope, where stage $$i$$ reads a buffer of size $$M$$ bytes and writes the next buffer of size $$M$$ bytes. Under lexical-scope RAII without manual `drop()` calls or artificial nested blocks, all $$k$$ buffers remain live until return:
 
@@ -215,30 +221,33 @@ For a 6-stage pipeline over 512 MiB host staging buffers, lexical-scope RAII pea
 
 Now look at the dark side. **ASAP destruction destroys C++-style scope guards.**
 
-In C++, `std::lock_guard<std::mutex> guard(mu);` only protects the critical section because `guard` stays alive until the closing `}`. Write `var guard = mu.lock()` in Mojo and never reference `guard` again. The liveness pass sees `guard`'s last use on the line that initialized it and emits `guard.__deinit__()` right there, **unlocking the mutex before the critical section executes**. The same failure hits raw pointers with untracked origins:
+In C++, `std::lock_guard<std::mutex> guard(mu);` only protects the critical section because `guard` stays alive until the closing `}`. Write `var guard = mu.lock()` in Mojo and never reference `guard` again. The liveness pass sees `guard`'s last use on the line that initialized it and emits `guard.__deinit__()` right there, **unlocking the mutex before the critical section executes**. Mojo's own `Mutex[T]` (in `std.experimental.sync`) owns the value it protects, so code that reaches the data through `guard[]` stays safe. The trap is the C++ habit of holding a lock to protect state that lives somewhere else. The same failure hits raw pointers with untracked origins:
 
 ```mojo
+from std.experimental.sync import Mutex
+
 # TRAP: C++-style scope guards and untracked raw pointers fail under ASAP.
-def broken_asap_patterns(mut mu: Mutex, n: Int):
+def broken_asap_patterns(mut mu: Mutex[Int], n: Int):
     # 1. TRAP A (Lock Guard): `guard` has no later use. ASAP calls
-    #    `guard.__deinit__()` here, releasing `mu` before the critical section!
+    #    `guard.__deinit__()` here, releasing `mu` before the call below.
+    #    `mu` only owns its Int; `update_shared_state()` touches other state.
     var guard = mu.lock()
     update_shared_state()
 
-    # 2. TRAP B (Untracked Pointer): if `untracked_ptr()` drops provenance
-    #    instead of binding `origin_of(buf)`, ASAP sees `buf`'s last use on
-    #    this line and frees the allocation before the loop writes to it!
-    var buf = HostBuffer[DType.float32](n)
-    var raw_ptr = buf.untracked_ptr()
+    # 2. TRAP B (Untracked Pointer): the cast drops `buf`'s origin, so ASAP
+    #    sees `buf`'s last use on this line and frees the allocation before
+    #    the loop writes through `raw_ptr`!
+    var buf = List[Float32](length=n, fill=0.0)
+    var raw_ptr = buf.unsafe_ptr().unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     # <-- buf.__deinit__() can legally execute right here!
     for i in range(n):
-        raw_ptr[i] = 1.0
+        raw_ptr.unsafe_offset(i)[] = 1.0
 ```
 
-This is a genuine trap if you port C++ idioms blindly. Credit to Modular: instead of telling programmers to litter code with `keep(guard)` intrinsics (which exist mainly for benchmarking and low-level pinning), Mojo gives you two compiler-enforced fixes.[^11]
+This is a genuine trap if you port C++ idioms blindly, and the compiler flags neither case. The manual's fix is explicit lifetime extension: write `_ = guard` or `_ = buf^` at the point where the value may die, which is also how MAX's GPU examples keep device buffers alive until queued kernels finish.[^11] Two language features remove the need for that line where it matters most:
 
-1. **Context managers (`with` blocks):** `__enter__` and `__exit__` anchor resource cleanup to a lexical block. Locks, `DeviceContext` streams, and Blackwell TMEM allocations use `with` so teardown never runs early.
-2. **Linear (explicitly destroyed) types (`not Deinitable`):** Rust's ownership model is *affine*: a value can be used at most once, and silently dropping it (or calling `std::mem::forget`) is always valid. Mojo adds true **linear types**. Opting out of automatic destruction via `not Deinitable else "..."` disables ASAP destruction completely and requires the caller to invoke a named `deinit self` method using `^` along every control-flow path.[^12] Forget to submit a GPU command batch or commit a transaction on an error branch, and the compiler rejects the build:
+1. **Context managers (`with` blocks):** `__enter__` and `__exit__` anchor cleanup to a lexical block instead of the last use. `with dev_buf.map_to_host() as host:` in MAX's GPU API gives the CPU a view of a device buffer and copies host-side writes back when the block exits. The stdlib `LockGuard` is not a context manager, so a lock still needs `guard[]` access or `_ = guard`.
+2. **Linear (explicitly destroyed) types (`not Deinitable`):** Rust's ownership model is *affine*: a value can be used at most once, and silently dropping it (or calling `std::mem::forget`) is always valid. Mojo adds true **linear types**. Opting out of automatic destruction via `not Deinitable else "..."` disables ASAP destruction completely. Every control-flow path must then consume the value with a named `deinit self` method (called with `^`) or transfer it out of scope.[^12] Forget to submit a GPU command batch or commit a transaction on an error branch, and the compiler rejects the build:
 
 ```mojo
 # FIX 1: Linear type. `not Deinitable` turns off ASAP destruction and forces
@@ -280,35 +289,35 @@ def safe_pipeline(should_commit: Bool) raises:
         batch^.discard()
 ```
 
-Lay the three systems models side by side. C++ gives you lexical RAII and no borrow checker. Rust gives you lexical RAII plus affine borrowing (and permits silent drops). Mojo gives you ASAP dataflow destruction by default (shrinking peak memory automatically), `Origin`-tracked views to extend owner liveness safely, `with` blocks for scoped guards, and linear types (`not Deinitable`) when silent drops are unacceptable. Once you unlearn C++ brace habits, the model is coherent and stronger than Rust on resource-obligation safety.
+Lay the three systems models side by side. C++ gives you lexical RAII and no borrow checker. Rust gives you lexical RAII plus affine borrowing (and permits silent drops). Mojo gives you ASAP dataflow destruction by default (shrinking peak memory automatically), `Origin`-tracked views to extend owner liveness safely, `with` blocks and `_ = value` for scoped guards, and linear types (`not Deinitable`) when silent drops are unacceptable. Once you unlearn C++ brace habits, the model is coherent and stronger than Rust on resource-obligation safety.
 
 ## The "Python Superset" Reality Check
 
-Open Modular's official Vision document today and you will find one blunt sentence: *"Mojo may or may not evolve into a full superset of Python, and that's okay."*[^13]
+Open Modular's official roadmap today and you will find one blunt sentence in its Phase 3 section: *"Mojo may or may not evolve into a full superset of Python, and it's okay if it doesn't."*[^13]
 
-That retreat was inevitable. Strict CPython parity fights ahead-of-time static compilation on four fronts where no clever parser can rescue you:
+That hedge was inevitable. Strict CPython parity fights ahead-of-time static compilation on four fronts where no clever parser can rescue you:
 
 - **Dynamic attribute tables and monkey-patching:** Any CPython object can mutate `__dict__` or swap methods at runtime. If `obj.step()` cannot assume a fixed struct layout or static callee, a compiler must either emit hash lookups and boxed dispatch or build a speculative tracing JIT with runtime guards (the exact machinery behind [TorchDynamo's guard failures and graph breaks]({% post_url 2026-07-22-how-torch-compile-works %})).
 - **The `PyObject*` C-API ABI:** Python's real moat is twenty years of C extensions (NumPy, SciPy, PyTorch, tokenizers) compiled directly against CPython's `ob_refcnt` and `ob_type` struct layouts. Keeping unboxed register scalars inside tight SIMD loops while preserving binary compatibility with arbitrary `PyObject*` extensions forces continuous boxing and refcount traffic across every seam.
 - **Unbounded integers vs. machine words:** Python's `int` is an arbitrary-precision heap bignum that never overflows. Mojo's `Int` is a register-width signed machine integer. Bridging them transparently breaks either Python semantics on big integers or hardware vectorization on loop counters.
 - **Whole-program type inference vs. separate compilation:** Inferring tight static types over unrestricted dynamic Python kills modular compilation and causes distant edits to trigger silent performance cliffs.
 
-By Mojo 1.0 and 1.1, Modular stopped pretending one file should hold two languages. Early Mojo split functions into permissive `def` and strict `fn`. Nobody wrote production kernels with dynamic `def`, and having two function keywords confused users without actually running CPython semantics. Modular deprecated `fn` in early 2026 and deleted it in Mojo 1.1 (September 2026), keeping `def` with Mojo's static systems rules.[^1] [^14] Dynamic `class`es never shipped.
+By Mojo 1.0 and 1.1, Modular stopped pretending one file should hold two languages. Early Mojo split functions into permissive `def` and strict `fn`. Mojo 0.26.2 (March 2026) gave `def` the semantics of `fn`, non-raising by default with explicit `raises`, and deprecated `fn`. Mojo 1.1 (September 2026) deleted it.[^7] Dynamic `class`es have not shipped. The roadmap lists them under Phase 3, which is marked not started.[^13]
 
 ### Explicit Python interop and the boundary math
 
-Giving up the literal superset pitch actually produced a better systems story, built on two explicit bridges.[^15]
+Giving up the literal superset pitch actually produced a better systems story, built on two explicit bridges.[^14]
 
 **Calling Python from Mojo** embeds CPython directly via `Python.import_module()` and exposes handles through `PythonObject` (wrapping `PyObject*`). You immediately reuse NumPy, PyTorch, or Hugging Face with 100% behavioral fidelity instead of waiting years for reimplementations.
 
-**Calling Mojo from Python** uses `PythonModuleBuilder` and `@export` (`PyInit_<mod>` with C ABI) to emit standard CPython extension modules straight from Mojo, cutting out C++, `pybind11`, `nanobind`, and CMake glue entirely.[^15]
+**Calling Mojo from Python** uses `PythonModuleBuilder` and `@export` (`PyInit_<mod>` with C ABI) to emit standard CPython extension modules straight from Mojo, cutting out C++, `pybind11`, `nanobind`, and CMake glue entirely.[^14]
 
 ```mojo
-from os import abort
-from python import PythonObject
-from python.bindings import PythonModuleBuilder
+from std.os import abort
+from std.python import PythonObject
+from std.python.bindings import PythonModuleBuilder
 
-# 1. Native Mojo kernel: unboxed machine scalars, SIMD, zero GIL contention.
+# 1. Native Mojo kernel: unboxed machine scalars, no PythonObject inside.
 def dot_product_native(a: Span[Float32, _], b: Span[Float32, _]) -> Float32:
     var acc: Float32 = 0.0
     for i in range(len(a)):
@@ -316,15 +325,17 @@ def dot_product_native(a: Span[Float32, _], b: Span[Float32, _]) -> Float32:
     return acc
 
 # 2. Boundary adapter: unbox PythonObject once on entry, never inside loops.
+#    Conversions from Python use the keyword-only `py=` initializer.
 def py_sum_scaled(py_n: PythonObject, py_scale: PythonObject) raises -> PythonObject:
-    var n = Int(py_n)
-    var scale = Float64(py_scale)
+    var n = Int(py=py_n)
+    var scale = Float64(py=py_scale)
     var total: Float64 = 0.0
     for i in range(n):
         total += Float64(i) * scale
     return PythonObject(total)
 
 # 3. Emit a standard CPython extension initializer directly from Mojo.
+#    An `abi(.c)` function can't raise, so errors go to `abort()`.
 @export
 def PyInit_fast_ops() abi(.c) -> PythonObject:
     try:
@@ -332,10 +343,10 @@ def PyInit_fast_ops() abi(.c) -> PythonObject:
         m.def_function[py_sum_scaled]("sum_scaled")
         return m.finalize()
     except e:
-        return abort[PythonObject](String("Failed to initialize module: ", e))
+        abort(t"error creating fast_ops: {e}")
 ```
 
-Modular's own documentation warns you to keep `PythonObject` conversions strictly at the module boundary.[^15] A three-line analytical model shows why. Let $$t_{\text{marshal}}$$ be the fixed C-API crossing cost (argument unpacking, `PyObject*` type checks, reference counting, and boxing the return value), $$t_{\text{py}}$$ the per-operation cost in CPython, and $$t_{\text{native}}$$ the per-operation cost in native Mojo. For $$N$$ operations inside one call, the realized speedup over Python is:
+Modular's own documentation warns you to keep `PythonObject` conversions strictly at the module boundary.[^14] A three-line analytical model shows why. Let $$t_{\text{marshal}}$$ be the fixed C-API crossing cost (argument unpacking, `PyObject*` type checks, reference counting, and boxing the return value), $$t_{\text{py}}$$ the per-operation cost in CPython, and $$t_{\text{native}}$$ the per-operation cost in native Mojo. For $$N$$ operations inside one call, the realized speedup over Python is:
 
 $$S(N) = \frac{N \cdot t_{\text{py}}}{t_{\text{marshal}} + N \cdot t_{\text{native}}}$$
 
@@ -349,7 +360,7 @@ $$N_{90\%} = \left\lceil \frac{9 \cdot t_{\text{marshal}}}{t_{\text{native}}} \r
 
 Use representative analytical values for a scalar loop: $$t_{\text{marshal}} = 150\text{ ns}$$, $$t_{\text{py}} = 50\text{ ns}$$, and $$t_{\text{native}} = 1\text{ ns}$$ (asymptotic $$50\times$$ speedup). Crossing the boundary for a single element ($$N = 1$$) yields $$S(1) = 50 / 151 \approx 0.33\times$$, a 3x **slowdown**. Breaking even takes $$N^* = 4$$ operations ($$S(4) \approx 1.30\times$$), and reaching 90% of native speed ($$45.0\times$$) requires $$N_{90\%} = 1{,}350$$ elements per call. Put a `PythonObject` inside an inner loop and you pay $$t_{\text{marshal}}$$ on every step, erasing everything MLIR gave you.
 
-Inside MAX model graphs, that boundary vanishes completely. You register a Mojo struct with `@compiler.register("op_name")`, implement `execute[target: StaticString]` on `InputTensor` and `OutputTensor` (replacing the older `ManagedTensorSlice`), and the MAX graph compiler (`rmo` -> `mo` -> `mogg` -> `mgp`) compiles your kernel straight into the same `MEF` graph artifact without opaque custom-call walls or Dynamo graph breaks.[^16]
+Inside MAX model graphs, that boundary disappears. You register a Mojo struct with `@extensibility.register("op_name")` and give it a static `execute()` whose tensor arguments are generic over traits (`Some[Output & Tensor]`, `Some[Input & Tensor]`) plus a `DeviceContext`. MAX 26.5 removed the old `compiler` package that provided `@compiler.register`, and MAX 26.8 stopped accepting `ManagedTensorSlice` arguments (`InputTensor`, `OutputTensor`) in `execute()`.[^15] The MAX graph compiler (`rmo` -> `mo` -> `map` -> `mogg` -> `mgp`) compiles your kernel into the same `MEF` artifact as the rest of the model, with no Dynamo graph break.[^3] Fusion runs in the MAP stage. An op that defines a static `elementwise()` method can fuse with its neighbors, including as a matmul epilogue. An op with its own `execute()` still runs as a separate kernel.[^15]
 
 ## GPU Kernels, Hardware Roofline, and the "Types Without Places" Test
 
@@ -357,11 +368,11 @@ Nobody migrates a production codebase to Mojo to speed up scalar Python scripts.
 
 Set Mojo next to the three GPU stacks we already unpacked on this blog:
 
-- **Triton** ([deep dive]({% post_url 2026-07-21-triton-compiler-deep-dive %})) raises the abstraction to blocks (`tl.load`, `tl.dot`) and hides threads, shared memory, and barriers. That buys rapid prototyping until `TritonGPUCoalesce` picks a mismatched layout and inserts an inner-loop `convert_layout` through shared memory, costing 2x to 5x throughput. Because Triton gives you no explicit thread or shared-memory model, fixing it means reading TTGIR dumps and fighting compiler heuristics.
+- **Triton** ([deep dive]({% post_url 2026-07-21-triton-compiler-deep-dive %})) raises the abstraction to blocks (`tl.load`, `tl.dot`) and hides threads, shared memory, and barriers. That buys rapid prototyping until a layout pass picks a layout the downstream op does not want and the compiler inserts a `convert_layout` through shared memory. In Triton issue #6206, three layout-propagation commits slowed a memory-bound MMA kernel from about 28.5 µs to 43.5 µs.[^16] Because Triton gives you no explicit thread or shared-memory model, fixing it means reading TTGIR dumps and fighting compiler heuristics.
 - **Pallas** ([deep dive]({% post_url 2026-07-24-pallas-mosaic-triton %})) gives you imperative `Ref` tiles tagged with memory spaces (`pltpu.SMEM`, `pltpu.VMEM`), lowering to Mosaic on TPU and Triton on GPU. On TPUs it shines; on GPUs it inherits Triton's ceiling, and in both cases it serializes the kernel as an opaque bytecode blob inside `stablehlo.custom_call`, blocking XLA fusion across the boundary.
 - **CUDA C++** gives you unrestricted access to `wgmma`, `tcgen05`, TMA, warp specialization, and inline PTX. You pay for that control with NVIDIA lock-in, brittle C++ template errors, `#ifdef __CUDA_ARCH__` dual compilation, and untyped `float*` pointers where host, global, and shared addresses share one type.
 
-Mojo occupies the middle ground none of those three cover: **single-source SIMT plus layout algebra in one MLIR compiler.**[^17] You can write structured indexing through `LayoutTensor` and `TileTensor`, and in the same kernel drop directly to `thread_idx`, `block_idx`, explicit shared memory (`stack_allocation[..., address_space = AddressSpace.SHARED]`), warp shuffles, `barrier()`, and vendor hardware intrinsics.
+Mojo occupies the middle ground none of those three cover: **single-source SIMT plus layout algebra in one MLIR compiler.**[^17] You can write structured indexing through `TileTensor` (which replaced `LayoutTensor`, removed in MAX 26.8),[^15] and in the same kernel drop directly to `thread_idx`, `block_idx`, explicit shared memory (`stack_allocation[dtype, address_space=.shared](...)`), warp shuffles, `barrier()`, and vendor hardware intrinsics.
 
 To see why `comptime` parameterization plus explicit hardware memory control matters on current silicon, run the resource math on a BF16 tiled GEMM targeting NVIDIA Blackwell (`sm_100`), the workload Modular analyzed in its Blackwell matmul series.[^18]
 
@@ -377,87 +388,106 @@ Across a 128-thread tile group (4 warps), keeping that 64 KiB accumulator in the
 
 $$R_{\text{acc}} = \frac{65{,}536}{128 \times 4} = 128\text{ registers/thread}$$
 
-before reserving a single register for loop counters, pointers, predicates, or TMA barrier descriptors. Blackwell (`sm_100`) introduces 256 KB of dedicated on-chip Tensor Memory (`TMEM`) per SM so `tcgen05` MMA instructions accumulate straight into TMEM instead of exhausting the register file.[^18] AMD's CDNA4 (`MI355X`) uses distinct MFMA shapes and LDS banking; Apple Silicon (`M1` through `M4`, targeted via Mojo's `AppleMetalFamily` backend) uses threadgroup memory and 32-lane SIMD groups (the client-side heterogeneity problem I covered in [Apple Has the Silicon for AI Agents. It Doesn't Have the Language.]({% post_url 2026-11-08-apple-has-the-silicon-not-the-language %})).
+before reserving a single register for loop counters, pointers, predicates, or TMA barrier descriptors. Blackwell (`sm_100`) introduces 256 KB of dedicated on-chip Tensor Memory (`TMEM`) per SM so `tcgen05` MMA instructions accumulate straight into TMEM instead of exhausting the register file.[^18] AMD's CDNA4 (`MI355X`) uses distinct MFMA shapes and LDS banking; Apple Silicon (MAX's Metal targets cover `M1` through `M6`)[^3] uses threadgroup memory and 32-lane SIMD groups (the client-side heterogeneity problem I covered in [Apple Has the Silicon for AI Agents. It Doesn't Have the Language.]({% post_url 2026-11-08-apple-has-the-silicon-not-the-language %})).
 
-In Mojo, `comptime` parameters specialize tile geometry and select target-specific MMA and memory paths via `comptime if`, while `AddressSpace` keeps global, shared, and local pointers statically distinct:
+In Mojo, `comptime` parameters specialize tile geometry and select target-specific MMA and memory paths via `comptime if`, while `AddressSpace` keeps global, shared, and local memory statically distinct. This transpose follows the `shared_tile_transpose.mojo` example in MAX's GPU memory guide:[^17]
 
 ```mojo
-from max.gpu import thread_idx, block_idx, barrier
+from layout import ImmTileTensor, MutTileTensor, TileTensor
+from layout import row_major, stack_allocation
+from max.gpu import block_idx, thread_idx
 from max.gpu.host import DeviceContext
-from max.layout import Layout, LayoutTensor
-from memory import stack_allocation, AddressSpace
+from max.gpu.sync import barrier
 
-comptime TILE = 16
+comptime dtype = DType.float32
+comptime SIZE = 1024
+comptime TILE = 32
+comptime ROWS_PER_PASS = 8
+comptime matrix_layout = row_major[SIZE, SIZE]()
 
-# 1. Single-source GPU kernel: LayoutTensor carries static tile layout and
-#    dtype, removing manual flat stride arithmetic from the inner body.
-def tiled_transpose[
-    dtype: DType,
-    layout: Layout,
-](
-    dst: LayoutTensor[dtype, layout, MutAnyOrigin],
-    src: LayoutTensor[dtype, layout, ImmutAnyOrigin],
-    rows: Int,
-    cols: Int,
+
+# 1. Single-source GPU kernel: TileTensor carries the static row-major layout
+#    and dtype, so the body indexes [row, col] instead of doing stride math.
+def staged_transpose(
+    input: ImmTileTensor[
+        dtype, type_of(matrix_layout), ImmUnsafeUntrackedOrigin
+    ],
+    output: MutTileTensor[
+        dtype, type_of(matrix_layout), MutUnsafeUntrackedOrigin
+    ],
 ):
-    # 2. Padded shared-memory tile (+1 stride avoids 32-bank conflicts on the
-    #    transposed read). `AddressSpace.SHARED` is enforced by the type system.
-    var smem = stack_allocation[
-        TILE * (TILE + 1),
-        Scalar[dtype],
-        address_space = AddressSpace.SHARED,
-    ]()
+    comptime assert input.flat_rank == 2 and output.flat_rank == 2
+    # 2. Padded shared-memory tile: the +1 column shifts each row by one bank,
+    #    so the transposed reads below do not conflict. `.shared` is part of
+    #    the tile's type.
+    var tile = stack_allocation[dtype, address_space=.shared](
+        row_major[TILE, TILE + 1]()
+    )
+    comptime assert tile.flat_rank == 2
 
     var tx = thread_idx.x
     var ty = thread_idx.y
-    var col = block_idx.x * TILE + tx
-    var row = block_idx.y * TILE + ty
+    var in_col = block_idx.x * TILE + tx
+    var in_row = block_idx.y * TILE + ty
+    comptime for i in range(0, TILE, ROWS_PER_PASS):
+        tile[ty + i, tx] = input[in_row + i, in_col]
 
-    if row < rows and col < cols:
-        smem[ty * (TILE + 1) + tx] = src[row, col]
-
-    # 3. Block-level barrier before cross-lane shared memory reads.
+    # 3. Block-level barrier before threads read what other threads wrote.
     barrier()
 
     var out_col = block_idx.y * TILE + tx
     var out_row = block_idx.x * TILE + ty
-    if out_row < cols and out_col < rows:
-        dst[out_row, out_col] = smem[tx * (TILE + 1) + ty]
+    comptime for i in range(0, TILE, ROWS_PER_PASS):
+        output[out_row + i, out_col] = tile[tx, ty + i]
 
 
-def launch_transpose(n: Int) raises:
-    comptime layout = Layout.row_major(1024, 1024)
-    # 4. `with DeviceContext()` pins stream lifetime lexically despite ASAP.
-    with DeviceContext() as ctx:
-        var d_src = ctx.enqueue_create_buffer[DType.float32](n * n)
-        var d_dst = ctx.enqueue_create_buffer[DType.float32](n * n)
+def launch_transpose() raises:
+    var ctx = DeviceContext()
+    var dev_in = ctx.enqueue_create_buffer[dtype](SIZE * SIZE)
+    var dev_out = ctx.enqueue_create_buffer[dtype](SIZE * SIZE)
+    var input = TileTensor(dev_in, matrix_layout)
+    var output = TileTensor(dev_out, matrix_layout)
 
-        var src_view = LayoutTensor[DType.float32, layout](d_src.unsafe_ptr())
-        var dst_view = LayoutTensor[DType.float32, layout](d_dst.unsafe_ptr())
+    # 4. `enqueue_function` checks the kernel's argument types at compile time.
+    ctx.enqueue_function[staged_transpose](
+        input.as_imm(),
+        output,
+        grid_dim=(SIZE // TILE, SIZE // TILE),
+        block_dim=(TILE, ROWS_PER_PASS),
+    )
 
-        # 5. `enqueue_function` (unified with `enqueue_function_checked`) checks
-        #    kernel parameter types statically before compiling and launching.
-        ctx.enqueue_function[tiled_transpose[DType.float32, layout]](
-            dst_view,
-            src_view,
-            n,
-            n,
-            grid_dim=(n // TILE, n // TILE),
-            block_dim=(TILE, TILE),
-        )
-        ctx.synchronize()
+    # 5. `map_to_host()` is a context manager: it synchronizes and gives the
+    #    CPU a view of the result for the length of the `with` block.
+    with dev_out.map_to_host() as host_out:
+        check_transpose(TileTensor(host_out, matrix_layout))
+
+    # 6. A DeviceBuffer's device pointer has an untracked origin, so nothing
+    #    ties `input` to `dev_in`. This use keeps `dev_in` alive until
+    #    `map_to_host()` has synchronized with the kernel.
+    _ = dev_in^
 ```
 
 Now run Mojo through the three-question placement audit from [Types Without Places, Places Without Types]({% post_url 2026-11-04-types-without-places %}).
 
-1. **Is the memory region *within* a device typed?** **Yes.** `address_space: AddressSpace` lives inside `Pointer` and `LayoutTensor`, lowering straight to target address spaces in LLVM (`ptr addrspace(N)`). Passing an `AddressSpace.SHARED` pointer where `AddressSpace.GLOBAL` is expected fails at compile time, and Mojo lets new accelerator backends extend `AddressSpace` cleanly rather than hardcoding OpenCL's fixed four qualifiers.[^10]
-2. **Is *which device* owns a buffer typed?** **No.** Multi-GPU code selects accelerators via runtime integer IDs (`DeviceContext(device_id=0)` vs. `DeviceContext(device_id=1)` and optional `api="cuda"`, `"hip"`, or `"metal"`).[^17] `DeviceBuffer` does not encode which GPU owns the allocation.
+1. **Is the memory region *within* a device typed?** **Yes.** `address_space: AddressSpace` is a parameter of `Pointer` and `TileTensor`, lowering straight to target address spaces in LLVM (`ptr addrspace(N)`). Passing a `.shared` pointer where a `.global` one is expected fails at compile time. Beyond OpenCL's fixed four qualifiers, the enum already carries vendor-specific cases such as `shared_cluster` (NVIDIA) and `buffer_resource` (AMD).[^10] [^17]
+2. **Is *which device* owns a buffer typed?** **No.** `DeviceContext` takes a compile-time `target` parameter for the kind of accelerator, but multi-GPU code selects the physical GPU via runtime integer IDs (`DeviceContext(device_id=0)` vs. `DeviceContext(device_id=1)` and optional `api="cuda"`, `"hip"`, or `"metal"`).[^17] `DeviceBuffer[dtype]` carries no target and does not encode which GPU owns the allocation.
 3. **Is *where a function executes* part of its type?** **Partially.** Mojo eliminates CUDA's `__host__`/`__device__` preprocessor split and statically checks argument types at `enqueue_function`. Target branches use `comptime if`. Yet a function signature still cannot express "this pointer lives on GPU 0 and this function runs on GPU 0."
 
 Here is the multi-GPU bug that compiles cleanly in Mojo, matching the SYCL `q0`/`q1` failure mode from [Types Without Places, Places Without Types]({% post_url 2026-11-04-types-without-places %}):
 
 ```mojo
+from max.gpu import global_idx
 from max.gpu.host import DeviceContext
+
+
+def vector_add_kernel(
+    dst: MutPointer[Float32, MutUnsafeUntrackedOrigin],
+    src: MutPointer[Float32, MutUnsafeUntrackedOrigin],
+    n: Int,
+):
+    if global_idx.x < n:
+        dst.unsafe_offset(global_idx.x)[] += src.unsafe_offset(global_idx.x)[]
+
 
 def multi_gpu_place_blindness(n: Int) raises:
     # 1. Two contexts bound to two physical GPUs via runtime integers.
@@ -472,29 +502,31 @@ def multi_gpu_place_blindness(n: Int) raises:
     # 3. Launch on GPU 0 while passing `buf1` allocated on GPU 1.
     #    Type checking passes; cross-device access faults or silently degrades at runtime.
     ctx0.enqueue_function[vector_add_kernel](
-        buf0.unsafe_ptr(),
-        buf1.unsafe_ptr(),
+        buf0,
+        buf1,
         n,
-        grid_dim=(n // 256,),
-        block_dim=(256,),
+        grid_dim=n // 256,
+        block_dim=256,
     )
     ctx0.synchronize()
+    _ = buf0^
+    _ = buf1^
 ```
 
 Mojo clears the intra-device memory bar better than CUDA and matches OpenCL/SYCL address spaces inside a far stronger metaprogramming system. Once you cross a PCIe or NVLink boundary onto a second device, placement drops back to runtime integers and discipline.
 
 ### Side-by-Side Architecture Comparison
 
-| Dimension | Mojo (1.0+ / MAX) | PyTorch (`torch.compile` + Triton) | JAX / XLA (Pallas + Mosaic / Triton) | CUDA C++ |
+| Dimension | Mojo (1.3 / MAX 26.8) | PyTorch (`torch.compile` + Triton) | JAX / XLA (Pallas + Mosaic / Triton) | CUDA C++ |
 |---|---|---|---|---|
 | **Compilation pipeline** | Direct MLIR (`lit` to `kgen`/`pop`/`hlcf` to Elaborator to `llvm`/`nvvm`/`rocdl`/Metal) | PEP 523 bytecode trace to FX to Inductor to Python AST to TTIR/TTGIR to LLVM/PTX | Python trace to jaxpr to StableHLO to HLO (Pallas serialized MLIR in `custom_call`) | `nvcc` / Clang C++ AST to split host/device IR to PTX to `ptxas` cubin |
-| **GPU abstraction level** | Hybrid SIMT + tile/layout algebra (`LayoutTensor`, `TileTensor`, threads, intrinsics) | Block/tile only (compiler chooses threads, SMEM, swizzles, pipelining) | Block/tile over explicit `Ref<space>` (Mosaic TPU DMA/VMEM, Triton on GPU) | Full SIMT + inline PTX + CUTLASS / CuTe C++ templates |
+| **GPU abstraction level** | Hybrid SIMT + tile/layout algebra (`TileTensor`, threads, intrinsics) | Block/tile only (compiler chooses threads, SMEM, swizzles, pipelining) | Block/tile over explicit `Ref<space>` (Mosaic TPU DMA/VMEM, Triton on GPU) | Full SIMT + inline PTX + CUTLASS / CuTe C++ templates |
 | **Compile-time metaprogramming** | First-class `comptime` in KGEN MLIR bytecode interpreter (emulated heap) | Python `tl.constexpr` constants + runtime autotuner decorators | Python tracing meta-program + `BlockSpec` / `GridMapping` | C++ templates, `constexpr`, `#ifdef __CUDA_ARCH__` |
 | **Memory safety & destruction** | Value semantics, `Origin` tracking, ASAP `__deinit__`, linear `not Deinitable` types | Python GC on host; untyped raw pointer arithmetic (`ptr + offs`) inside Triton | Functional arrays in JAX; raw `Ref` mutations inside Pallas kernels | Manual / lexical RAII on host; raw untyped pointers on device |
 | **Hardware portability** | x86/Arm CPUs, NVIDIA (Hopper/Blackwell), AMD (MI300X/MI355X), Apple Metal | NVIDIA primary, AMD ROCm mature, CPU via Inductor C++/OpenMP | Google TPU first-class (Mosaic), NVIDIA/AMD GPUs (XLA + Triton) | NVIDIA only (HIP requires porting layer) |
-| **Region within device typed?** | Yes (`AddressSpace` in `Pointer` / `LayoutTensor`, target-extensible) | No (compiler infers SMEM/register placement) | Yes on TPU (`tpu.memory_space` enum); opaque on GPU | No (`float*` for global, shared, local, host) |
+| **Region within device typed?** | Yes (`AddressSpace` in `Pointer` / `TileTensor`, with vendor-specific cases) | No (compiler infers SMEM/register placement) | Yes on TPU (`tpu.memory_space` enum); opaque on GPU | No (`float*` for global, shared, local, host) |
 | **Which device / topology typed?** | No (runtime `device_id` on `DeviceContext`) | No (runtime `torch.device` + Dynamo guards) | Mesh axes in JAX `ShapedArray` aval; concrete devices at runtime | No (runtime `int` device ID) |
-| **Graph fusion across custom kernels** | Seamless inside MAX (`@compiler.register` in same MLIR stack) | Inductor fuses Triton kernels; C++ custom ops need manual fake-tensor registrations | Blocked across `stablehlo.custom_call` bytecode barrier | External opaque library call from frameworks |
+| **Graph fusion across custom kernels** | Inside MAX, `elementwise()` custom ops fuse in the MAP stage; `execute()` ops run as their own kernels (`@extensibility.register`) | Inductor fuses Triton kernels; C++ custom ops need manual fake-tensor registrations | Blocked across `stablehlo.custom_call` bytecode barrier | External opaque library call from frameworks |
 
 ## Where Mojo Wins, and Where It Still Hurts
 
@@ -503,13 +535,13 @@ Stop asking whether Mojo replaces Python. It doesn't. Ask the real systems quest
 **Where Mojo wins decisively:**
 
 - **Multi-vendor roofline kernels without surrendering hardware control.** Shipping custom FlashAttention, FP8/MXFP4 GEMMs, or paged KV-cache kernels across NVIDIA Blackwell, AMD MI355X, and Apple Silicon from one source tree is where Mojo shines. Triton hides Blackwell TMEM and warp specialization behind heuristics; CUDA locks you to NVIDIA; parallel CUDA/HIP/Metal C++ codebases burn engineering headcount.
-- **Eliminating the Python-to-C++ binding tax.** `PythonModuleBuilder` and MAX `@compiler.register` remove `pybind11`, CMake, and ABI boilerplate while sharing types and layout algebra across host and device code.
-- **Saner compile-time metaprogramming.** Evaluating layout algebra and target specialization inside KGEN's MLIR interpreter beats untangling 400-line CUTLASS C++ template tracebacks every single day.
+- **Eliminating the Python-to-C++ binding tax.** `PythonModuleBuilder` and MAX `@extensibility.register` remove `pybind11`, CMake, and ABI boilerplate while sharing types and layout algebra across host and device code.
+- **Saner compile-time metaprogramming.** Evaluating layout algebra and target specialization inside KGEN's MLIR interpreter beats untangling CUTLASS C++ template error traces every single day.
 
 **Where Mojo still hurts:**
 
 - **Ecosystem gravity and profiler muscle memory.** CUDA owns twenty years of NCCL, cuBLASLt, CUTLASS, and Nsight Compute source-level SASS workflows. PyTorch plus Triton owns research iteration speed because nobody leaves `torch.Tensor` unless latency or multi-vendor economics force them to.
-- **Deferred post-1.0 systems features.** Modular kept 1.0 scoped to kernel programming and pushed mature async concurrency, private struct fields (access control), and full pattern matching to post-1.0 milestones.[^14] For general-purpose concurrent network services, Rust and C++ still offer a more complete toolbox.
+- **Deferred post-1.0 systems features.** Modular kept 1.0 scoped to kernel programming and left async concurrency, private struct fields (access control), and pattern matching for after 1.0.[^19] Pattern matching has since landed: `match` shipped in 1.2 (October 2026), and `enum` and `union` declarations in 1.3.[^7] Access control is still marked not started on the roadmap. The 1.1 release notes call async support unfinished and made the coroutine types private.[^7] [^13] For general-purpose concurrent network services, Rust and C++ still offer a more complete toolbox.
 - **Monomorphization discipline.** Making `comptime` easy tempts teams into over-parameterizing kernels and paying for it in compile latency and binary bloat.
 - **Place-blind multi-GPU boundaries.** `AddressSpace` prevents intra-GPU pointer mixups, yet cross-device ownership and cluster topology still sit outside the type system.
 
@@ -517,42 +549,44 @@ As I argued in [Syntax Is Table Stakes]({% post_url 2026-12-27-syntax-is-table-s
 
 ## References
 
-[^1]: **Modular 26.5: Mojo 1.0 is here!:** Official release announcement for Mojo 1.0 (August 11, 2026) and its source-stability guarantees. ([Link](https://www.modular.com/blog/modular-26-5-mojo-1-0-is-here))
+[^1]: **Modular 26.5: Mojo 1.0 is here!:** Official release announcement for Mojo 1.0 (August 11, 2026). The 1.0.0 release notes define the stability promise: most core language features are stable, and the standard library starts with a deliberately small set of stable APIs. ([Blog](https://www.modular.com/blog/modular-26-5-mojo-1-0-is-here), [Release notes](https://github.com/modular/modular/blob/714b33fbefb3be23a5c9d3f26df436b2ac987225/Mojo/docs/site/releases/v1.0.0.md))
 
-[^2]: **Mojo is now open source!:** Modular announcement open-sourcing the Mojo compiler, runtime, LSP server, debugger, and toolchain under the Apache 2.0 license with LLVM exceptions (August 18, 2026). ([Link](https://www.modular.com/blog/mojo-is-now-open-source))
+[^2]: **Mojo is now open source!:** Modular announcement open-sourcing the Mojo compiler and toolchain under the Apache 2.0 license with LLVM exceptions (August 18, 2026). ([Link](https://www.modular.com/blog/mojo-open-source))
 
-[^3]: **Modular GitHub Monorepo (`modular/modular`):** Open-source repository containing the Mojo compiler (`/Mojo/lib/`), standard library (`/Mojo/stdlib/`), MAX compute kernels (`/max/kernels/`), graph compiler (`/GraphCompiler/`), and runtime (`/MLRT/`). ([Link](https://github.com/modular/modular))
+[^3]: **Modular GitHub Monorepo (`modular/modular`) at `714b33f`:** Contains the Mojo compiler (`Mojo/lib/`), standard library (`Mojo/stdlib/`), MAX kernels (`max/kernels/`), graph compiler (`GraphCompiler/`), and runtime (`MLRT/`). `GraphCompiler/docs/GraphCompiler.md` documents the RMO, MO, MAP (where fusion runs), MOGG, and MGP dialects. The `max warm-cache` docs define MEF as the Modular Executable Format, and `max/_plugin/metal/targets.mojo` lists the Metal targets from `apple-m1` to `apple-m6`. ([Repository](https://github.com/modular/modular), [GraphCompiler.md](https://github.com/modular/modular/blob/714b33fbefb3be23a5c9d3f26df436b2ac987225/GraphCompiler/docs/GraphCompiler.md), [warm-cache.rst](https://github.com/modular/modular/blob/714b33fbefb3be23a5c9d3f26df436b2ac987225/max/python/docs/cli/warm-cache.rst), [Metal targets](https://github.com/modular/modular/blob/714b33fbefb3be23a5c9d3f26df436b2ac987225/max/mojo/max/_plugin/metal/targets.mojo))
 
-[^4]: **Mojo Compiler Walkthrough (`MojoCompilerWalkthrough.md`):** Modular's architecture guide documenting the `lit`, `kgen`, `pop`, and `hlcf` MLIR dialects, `LowerLIT`, the Elaborator, and the KGEN compile-time interpreter. ([Link](https://github.com/modular/modular/blob/main/Mojo/docs/compiler/MojoCompilerWalkthrough.md))
+[^4]: **Mojo Compiler Walkthrough (`MojoCompilerWalkthrough.md`):** Modular's architecture guide documenting the `lit`, `kgen`, `pop`, and `hlcf` MLIR dialects, `LowerLIT`, the Elaborator, the KGEN compile-time interpreter, and the `LowerKGENToLLVM`, `LowerPOPToLLVM`, and `LowerControlFlow` passes. ([Link](https://github.com/modular/modular/blob/714b33fbefb3be23a5c9d3f26df436b2ac987225/Mojo/docs/compiler/MojoCompilerWalkthrough.md))
 
-[^5]: **Building Modern Language Frontends with MLIR: Lessons from Mojo's Compile-Time Meta-Programming:** Chris Lattner and Billy Zhu, 2025 US LLVM Developers' Meeting. Details how Mojo maps parametric polymorphism and compile-time metaprogramming directly onto MLIR attributes. ([Slides](https://llvm.org/devmtg/2025-10/slides/technical_talks/lattner_zhu.pdf), [Video](https://www.youtube.com/watch?v=UpsvFo2dQF8))
+[^5]: **Building Modern Language Frontends with MLIR: Lessons from Mojo's Compile-Time Meta-Programming:** Chris Lattner and Billy Zhu, 2025 US LLVM Developers' Meeting. Details how Mojo maps parametric polymorphism and compile-time metaprogramming directly onto MLIR attributes. ([Slides](https://llvm.org/devmtg/2025-10/slides/technical_talks/lattner_zhu.pdf), [Video](https://www.youtube.com/watch?v=5RpOF-F0Gps))
 
 [^6]: **Mojo Compile-time Interpreter in MLIR:** Weiwei Chen, 2026 EuroLLVM Developers' Meeting. Covers the bytecode interpreter architecture, emulated virtual memory for compile-time allocations, and constant materialization into runtime IR. ([Slides](https://llvm.org/devmtg/2026-04/slides/quick_talk/quick_talk_chen.pdf))
 
-[^7]: **Mojo Manual: Parameterization and Metaprogramming:** Official documentation covering compile-time parameters, `comptime` expressions, and parametric structs and functions. ([Link](https://docs.modular.com/mojo/manual/parameters))
+[^7]: **Mojo release notes, 0.25.7 through 1.3.0, and Mojo Manual: Parameterization:** The release notes date each syntax change: `comptime` as a synonym for `alias` (0.25.7, November 20, 2025), `alias` warnings (0.26.1, January 29, 2026), `fn` deprecated and `comptime if`/`comptime for` added (0.26.2, March 19, 2026), `fn` an error (1.0.0b2, June 18, 2026), `read` renamed `imm` and `Pointer` unified with `UnsafePointer` (1.0.0), `fn`, `alias`, `read`, and `ImmutOrigin` removed (1.1.0, September 17, 2026), `match` added (1.2.0, October 22, 2026), and `enum`/`union` declarations plus the removal of the `UnsafePointer` alias (1.3.0, December 17, 2026). The 1.1.0 notes also describe async support as unfinished. ([Release notes](https://github.com/modular/modular/tree/714b33fbefb3be23a5c9d3f26df436b2ac987225/Mojo/docs/site/releases), [Parameterization](https://mojolang.org/docs/manual/parameters/))
 
-[^8]: **Mojo Manual: Value Ownership:** Official guide to value semantics, argument conventions (`read`, `mut`, `var`, `out`, `deinit`), and ownership transfer with the `^` operator. ([Link](https://docs.modular.com/mojo/manual/values/ownership/))
+[^8]: **Mojo Manual: Introduction to ownership:** Official guide to value semantics, the six argument conventions (`imm`, `mut`, `var`, `ref`, `out`, `deinit`), and ownership transfer with the `^` operator. ([Link](https://mojolang.org/docs/manual/values/))
 
-[^9]: **Mojo Manual: Lifetimes, Origins, and References:** Official documentation for `Origin`, `MutOrigin`, `ImmutOrigin`, `origin_of()`, origin unions, and compiler lifetime checking. ([Link](https://docs.modular.com/mojo/manual/values/lifetimes/))
+[^9]: **Mojo Manual: Lifetimes, origins, and references:** Official documentation for `Origin`, `MutOrigin`, `ImmOrigin`, `origin_of()`, untracked origins, and compiler lifetime checking. ([Link](https://mojolang.org/docs/manual/values/lifetimes/))
 
-[^10]: **Mojo Manual: Pointers:** Official reference for the unified `Pointer` type (and `UnsafePointer` alias), `Origin` parameterization, and target-extensible `AddressSpace` parameters. ([Link](https://docs.modular.com/mojo/manual/pointers/))
+[^10]: **Mojo Manual: Intro to pointers:** Official guide to the `Pointer` type, its `Origin` parameterization, and its `AddressSpace` parameter. ([Link](https://mojolang.org/docs/manual/pointers/))
 
-[^11]: **Mojo Manual: Automatic Value Destruction:** Official specification of Mojo's As-Soon-As-Possible (ASAP) destruction policy, last-use liveness analysis, and `__deinit__(deinit self)`. ([Link](https://docs.modular.com/mojo/manual/lifecycle/automatic-destruction/))
+[^11]: **Mojo Manual: Automatic value destruction:** Official specification of Mojo's As-Soon-As-Possible (ASAP) destruction policy, last-use liveness, `__deinit__(deinit self)`, and explicit lifetime extension with `_ = value` for lock guards and untracked pointers. ([Link](https://mojolang.org/docs/manual/lifecycle/death/))
 
-[^12]: **Mojo Manual: Explicit Destruction:** Official documentation for linear types using `not Deinitable` and named `deinit self` consumption methods. ([Link](https://docs.modular.com/mojo/manual/lifecycle/explicit-destruction))
+[^12]: **Mojo Manual: Requiring explicit destruction:** Official documentation for linear types using `not Deinitable` and named `deinit self` consumption methods. ([Link](https://mojolang.org/docs/manual/lifecycle/explicit-destroy/))
 
-[^13]: **Mojo's Vision and Roadmap:** Official Modular documents outlining Mojo's design goals, including the explicit stance that Mojo may or may not evolve into a full superset of Python. ([Vision](https://docs.modular.com/mojo/vision), [Roadmap](https://docs.modular.com/mojo/roadmap))
+[^13]: **Mojo's Vision and Roadmap:** Official Modular documents outlining Mojo's design goals. The Roadmap's Phase 3 (dynamic object-oriented programming, marked not started) says Mojo may or may not evolve into a full superset of Python, and it lists access control as not started. ([Vision](https://mojolang.org/project/vision/), [Roadmap](https://mojolang.org/project/roadmap/))
 
-[^14]: **The Path to Mojo 1.0:** Modular roadmap post establishing Phase 1 kernel-programming goals for 1.0 and deferring features such as async concurrency, access control, and pattern matching to post-1.0 versions. ([Link](https://www.modular.com/blog/the-path-to-mojo-1-0))
+[^14]: **Mojo Manual: Python interoperability:** Official reference for `PythonObject`, `Python.import_module()`, and building CPython extension modules with `PythonModuleBuilder`, `@export`, `abi(.c)`, `Int(py=...)`, and `abort()`. ([Python interoperability](https://mojolang.org/docs/manual/python/), [Calling Mojo from Python](https://mojolang.org/docs/manual/python/mojo-from-python/))
 
-[^15]: **Mojo Manual: Python Interoperability:** Official reference for `PythonObject`, `Python.import_module()`, and `PythonModuleBuilder` for building native CPython extension modules in Mojo. ([Link](https://docs.modular.com/mojo/manual/python/))
+[^15]: **MAX: Build custom ops for GPUs, and the MAX 26.5 and 26.8 release notes:** The guide registers Mojo kernels with `@extensibility.register` and tensor-trait arguments (`Some[Input & Tensor]`, `Some[Output & Tensor]`), and explains that ops with a static `elementwise()` method can fuse while `execute()` ops run as their own kernels. MAX 26.5 removed the `compiler` package. MAX 26.8 removed `LayoutTensor` and stopped accepting `ManagedTensorSlice` arguments in `execute()`. ([Guide](https://max.modular.com/develop/build-custom-ops/), [26.5 notes](https://github.com/modular/modular/blob/714b33fbefb3be23a5c9d3f26df436b2ac987225/max/docs/site/releases/v26.5.md), [26.8 notes](https://github.com/modular/modular/blob/714b33fbefb3be23a5c9d3f26df436b2ac987225/max/docs/site/releases/v26.8.md))
 
-[^16]: **MAX Custom Operations:** Official guide to registering custom Mojo CPU and GPU kernels directly inside MAX computation graphs via `@compiler.register`, `InputTensor`, and `OutputTensor`. ([Link](https://docs.modular.com/max/develop/build-custom-ops))
+[^16]: **Triton issue #6206, "Performance Regression of Memory-bound MMA+Scale Kernels":** Reports a reproducer slowing from about 28.5 µs to 43.5 µs after three commits that changed layout propagation and shared-memory allocation. ([Link](https://github.com/triton-lang/triton/issues/6206))
 
-[^17]: **Mojo Manual: GPU Programming Fundamentals:** Official reference covering `DeviceContext`, `enqueue_function`, multi-GPU `device_id` selection, shared memory, and layout abstractions. ([Fundamentals](https://docs.modular.com/mojo/manual/gpu/fundamentals), [Tutorial](https://docs.modular.com/mojo/manual/gpu/intro-tutorial))
+[^17]: **MAX: GPU programming fundamentals and GPU memory hierarchy:** Official guides covering `DeviceContext`, `enqueue_function`, multi-GPU `device_id` and `api` selection, `AddressSpace` values including `shared_cluster` and `buffer_resource`, shared-memory `stack_allocation`, and the `shared_tile_transpose.mojo` example. ([Fundamentals](https://max.modular.com/gpu/fundamentals/), [Tutorial](https://max.modular.com/gpu/intro-tutorial/), [Memory](https://max.modular.com/gpu/memory/), [shared_tile_transpose.mojo](https://github.com/modular/modular/blob/714b33fbefb3be23a5c9d3f26df436b2ac987225/max/docs/site/code/gpu/memory/shared_tile_transpose.mojo))
 
-[^18]: **Matrix Multiplication on Blackwell, Part 1: Introduction:** Modular engineering series detailing custom Mojo GEMM kernels on NVIDIA Blackwell (`sm_100`) using TMA, `tcgen05` tensor core instructions, and 256 KB on-chip TMEM. ([Link](https://modular.com/blog/matrix-multiplication-on-blackwell-part-1-introduction))
+[^18]: **Matrix Multiplication on Blackwell: Part 1 - Introduction:** Modular engineering series detailing custom Mojo GEMM kernels on NVIDIA Blackwell (`sm_100`) using TMA, `tcgen05` tensor core instructions, and 256 KB of on-chip TMEM. ([Link](https://www.modular.com/blog/matrix-multiplication-on-nvidias-blackwell-part-1-introduction))
+
+[^19]: **The Path to Mojo 1.0:** Modular roadmap post establishing Phase 1 kernel-programming goals for 1.0 and deferring features such as async concurrency, access control, and pattern matching to post-1.0 versions. ([Link](https://www.modular.com/blog/the-path-to-mojo-1-0))
 
 ---
 
-*Disclaimer: Researched and drafted with AI assistance (Gemini 4 Neon). Direction, technical judgment, and final edits are mine; every claim is traceable to the sources cited above.*
+*Disclaimer: Researched and drafted with AI assistance (Gemini 4 Neon, Claude Opus 5.5). Direction, technical judgment, and final edits are mine; every claim is traceable to the sources cited above.*
