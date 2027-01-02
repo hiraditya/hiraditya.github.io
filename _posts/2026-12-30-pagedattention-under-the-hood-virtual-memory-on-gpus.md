@@ -9,9 +9,9 @@ math: true
 
 {% include katex.html %}
 
-Open `nvidia-smi` on a 2022-era LLM server running contiguous KV caches and 92% of HBM reads occupied while Nsight Compute shows your decode batch stuck in the teens and Streaming Multiprocessors (SMs) idling on bandwidth. The memory is reserved, not used.
+Open `nvidia-smi` on a 2022-era LLM server running contiguous KV caches and HBM reads as nearly full, while the decode batch stays small and Streaming Multiprocessors (SMs) sit underused. The memory is reserved, not used.
 
-In their SOSP 2023 profiling of LLM serving engines, Kwon et al. measured how much allocated KV cache actually held real token states.[^1] Only **20.4% to 38.2%**. Even an impossible oracle (`Orca (Oracle)`) that knows every request's exact output length before generation begins left **61.8%** of KV memory empty, while max-length pre-allocation (`Orca (Max)`) utilized just **20.4%**. Between 62% and 80% of the board's HBM sat empty, capping batch sizes and starving GEMMs downstream.
+In their SOSP 2023 paper, Kwon et al. measured how much allocated KV cache actually held real token states in their own reimplementations of Orca-style contiguous allocators (Fig. 2).[^1] Only **20.4% to 38.2%**. Even an impossible oracle (`Orca (Oracle)`) that knows every request's exact output length before generation begins left **61.8%** of KV memory without token state, while max-length pre-allocation (`Orca (Max)`) utilized just **20.4%**. Between 62% and 80% of the KV-cache memory held no token state, capping batch sizes and starving GEMMs downstream.
 
 PagedAttention broke that wall by borrowing virtual memory paging from operating systems, lifting KV utilization to **96.3%** (3.7% waste) and boosting throughput 2x to 4x.[^1] That headline is famous. Less examined is what happens on the GPU when you build virtual memory in user-space CUDA kernels with no hardware Translation Lookaside Buffer (TLB) caching your page table.
 
@@ -23,11 +23,11 @@ Contiguous attention kernels expect each sequence's keys and values in a flat bu
 
 That constraint breaks HBM efficiency three ways:
 
-1. **Reserved future slots.** Even an oracle revealing $$S_{\text{final}}$$ at admission forces a contiguous allocator to reserve all $$S_{\text{final}}$$ slots upfront so the tensor never relocates. A 200-token prompt generating 1,800 tokens holds 1,800 empty slots on step 1 and averages 50% empty reserved capacity over its decode lifetime. That alone explains why `Orca (Oracle)` peaked at 38.2% utilization.[^1]
+1. **Reserved future slots.** Even an oracle revealing $$S_{\text{final}}$$ at admission forces a contiguous allocator to reserve all $$S_{\text{final}}$$ slots upfront so the tensor never relocates. A 200-token prompt generating 1,800 tokens holds 1,800 empty slots on step 1 and averages about 45% empty reserved capacity over its decode lifetime. Reservation is not the whole story. Fig. 2 charges 25.2% of `Orca (Oracle)`'s KV memory to reservation and 36.6% to external fragmentation and other overhead, which leaves 38.2% average utilization.[^1]
 2. **Internal fragmentation from over-estimation.** Without an oracle, engines reserve `max_model_len` (`Orca (Max)`) or round up to powers of two (`Orca (Pow2)`). On Llama-3.1-70B in BF16 (`max_position_embeddings = 131072`, 80 layers, 8 KV heads, `head_dim = 128`), one full-context sequence costs 40 GiB across a TP=4 node (10 GiB per GPU).[^2] Pre-allocating 4,096 tokens for chat turns finishing at 450 tokens wastes nearly 90% of every slab.
 3. **External fragmentation between slabs.** As variable-length requests finish and free contiguous slabs, HBM fractures into gaps. A GPU with 12 GiB free in scattered 60 MiB pockets rejects a 128 MiB request unless the runtime stalls the batch to compact memory.
 
-Do not try to dodge pre-allocation by growing slabs dynamically with `cudaMalloc` and `cudaFree`. Legacy CUDA allocations force an implicit device-wide synchronization across all streams, halting every active kernel while the driver updates heap and page-table state.[^3] Moving to CUDA's stream-ordered allocator (`cudaMallocAsync` and `cudaFreeAsync`) removes the global sync stall, not the contiguity tax.[^3] Doubling a live sequence still copies its entire KV history across HBM and still fragments the pool with mismatched slab sizes.
+Do not try to dodge pre-allocation by growing slabs dynamically with `cudaMalloc` and `cudaFree`. NVIDIA's programming guide states that managing allocations with `cudaMalloc` and `cudaFree` makes the GPU synchronize across all executing CUDA streams.[^3] Moving to CUDA's stream-ordered allocator (`cudaMallocAsync` and `cudaFreeAsync`) removes the global sync stall, not the contiguity tax.[^3] Doubling a live sequence still copies its entire KV history across HBM and still fragments the pool with mismatched slab sizes.
 
 ## Software paging on a GPU, and the TLB you did not get
 
@@ -39,28 +39,28 @@ PagedAttention discards virtual contiguity altogether. The runtime reserves one 
 | Physical page frame | Fixed KV block ($$B$$ tokens) | GPU physical page (2 MiB stock; 64-256 KiB patched) |
 | Page table | `int32 block_tables[num_seqs, max_blocks]` in HBM | GPU hardware page tables in driver |
 | Demand allocation | CPU ledger pops free block ID (no driver call) | `cuMemMap` / `vMemMap` host driver call |
-| Fork + Copy-on-Write | Refcounts + `copy_blocks` CUDA kernel | Virtual aliasing via `cuMemMap` (page-aligned) |
+| Fork + Copy-on-Write | Refcounts + block copy (V0 `copy_blocks` kernel; V1 `copy_kv_cache_blocks_inplace`) | Virtual aliasing via `cuMemMap` (page-aligned) |
 | Translation cache | **None in hardware** (L1/L2 data cache only) | GPU hardware L1/L2 TLB |
 
-Copy-on-Write follows directly from that software page table. During beam search, parallel sampling, or shared system prompts, multiple sequences point their `block_table` entries at the same physical block IDs while the ledger increments reference counts.[^1] Shared blocks stay read-only. When diverging paths append into a shared tail block (`refcount > 1`), the engine allocates one free block, launches vLLM's `copy_blocks` kernel (`csrc/cache_kernels.cu`), decrements the old refcount, and flips one `int32` entry.[^4] Zero driver calls. Zero page faults.
+Copy-on-Write follows directly from that software page table. During beam search, parallel sampling, or shared system prompts, multiple sequences point their `block_table` entries at the same physical block IDs while the ledger increments reference counts.[^1] Shared blocks stay read-only. In the original vLLM design, when diverging paths appended into a shared tail block (`refcount > 1`), the engine allocated one free block, copied the old one with a `copy_blocks` CUDA kernel in `csrc/cache_kernels.cu`, decremented the old refcount, and flipped one `int32` entry. vLLM removed that unused op in December 2025 ([#30967](https://github.com/vllm-project/vllm/pull/30967)). At the series pin (`5df63a7`), V1 needs copy-on-write only when a prefix-cache hit ends inside a block. The KV cache manager redirects the shared tail to a private block, and the worker copies it with `copy_kv_cache_blocks_inplace`, a batched tensor copy.[^4] Zero driver calls either way. Zero page faults.
 
 Now drop the OS analogy and check the silicon.
 
-On a CPU, dedicated L1/L2 hardware TLBs sit beside address generation and resolve virtual addresses in parallel with virtually indexed L1 cache lookups. NVIDIA GPUs ship with a real hardware MMU and TLB hierarchy too. Microbenchmarking Volta, Jia et al. showed a virtually indexed L1 data cache, a physically indexed L2 cache, and a two-level hardware TLB covering 32 MiB at L1 (via 2 MiB entries) and 8,192 MiB at L2.[^5] Hopper microbenchmarks confirm the same split between virtually addressed SM-local state and physically addressed L2 partitions and HBM.[^6]
+On a CPU, dedicated L1/L2 hardware TLBs sit beside address generation and resolve virtual addresses in parallel with virtually indexed L1 cache lookups. NVIDIA GPUs ship with a real hardware MMU and TLB hierarchy too. Microbenchmarking Volta, Jia et al. showed a virtually indexed L1 data cache, a physically indexed L2 cache, and a two-level hardware TLB covering 32 MiB at L1 (via 2 MiB entries) and 8,192 MiB at L2.[^5] Luo et al.'s Hopper microbenchmarks cover the partitioned L2, TMA and `wgmma`, but report no TLB measurements, so the TLB figures in this post are Volta's.[^6]
 
 **PagedAttention does not replace the GPU's hardware MMU. It stacks a second, unaccelerated software translation layer on top of it.**
 
 ```mermaid
 flowchart LR
     subgraph HW["1. Native Hardware MMU (Contiguous KV)"]
-        H1["Kernel VA: base + tok * stride"] --> H2["Hardware L1/L2 TLB (2 MiB pages)"]
+        H1["Kernel VA: base + tok * stride"] --> H2["Hardware L1/L2 TLB"]
         H2 --> H3["Direct HBM/L2 fetch (1 memory op)"]
     end
 
     subgraph SW["2. PagedAttention (Double Translation)"]
         S1["logical_blk = tok / B"] --> S2["SW load: phys = block_table[logical_blk]"]
         S2 --> S3["64-bit IMAD: base + phys * blk_stride + off"]
-        S3 --> S4["Hardware L1/L2 TLB (2 MiB backing slab)"]
+        S3 --> S4["Hardware L1/L2 TLB (backing slab)"]
         S4 --> S5["HBM/L2 fetch of K/V (2 dependent ops)"]
     end
 
@@ -71,7 +71,7 @@ flowchart LR
     end
 ```
 
-When vLLM allocates its unified KV backing slab at startup, the CUDA driver maps that giant buffer with 2 MiB huge pages, so the GPU's hardware TLB hits effortlessly. Above it, the silicon knows nothing about `block_tables`. Inside every attention kernel's inner loop, threads execute an explicit software page-table walk:
+vLLM allocates its KV backing slab once at startup. NVIDIA does not document which page size the driver uses for an ordinary allocation, and Jia et al.'s Volta L2 TLB reach of about 8 GiB is smaller than a 40 GiB slab, so the hardware layer is not free either.[^5] Above it, the silicon knows nothing about `block_tables`. Inside the classic PagedAttention kernel's inner loop, threads execute an explicit software page-table walk:
 
 ```cpp
 const int64_t physical_block_number = static_cast<int64_t>(block_table[block_idx]);
@@ -82,13 +82,13 @@ At the SASS and SM level, that line levies four concrete taxes per block transit
 1. **Dependent load serialization.** The warp cannot form the physical K or V address until `block_table[block_idx]` returns from L1, L2, or HBM, placing an `LDG.E.32` straight on the critical path ahead of every block's KV loads.
 2. **64-bit address arithmetic.** That `static_cast<int64_t>` is mandatory. On an 80 GB H100 holding a 40+ GiB KV slab, `physical_block_number * kv_block_stride` overflows signed 32-bit integers, forcing wider `IMAD.WIDE` instructions and extra 32-bit register pairs to hold live 64-bit base pointers.
 3. **Data-cache contention.** Without dedicated TLB SRAM, `block_table` lines compete with K/V vectors for L1/L2 residence. At `B = 16`, the table stays tiny; at `B = 1` across 64 concurrent 32K requests, active `block_tables` swell to **8.0 MiB**, claiming 16% of Hopper's 50 MiB L2 cache just for pointers.
-4. **Attention kernel latency overhead.** Kwon et al. measured PagedAttention's decode kernel running **20% to 26% slower** per attention call than FasterTransformer's contiguous kernel due to block-table loads and variable-length control flow.[^1] Quadrupling batch size crushed that 20% hit in 2023; on Hopper and Blackwell at 128K contexts, every translation cycle stings more.
+4. **Attention kernel latency overhead.** Kwon et al. measured PagedAttention's decode kernel running **20% to 26% slower** per attention call than FasterTransformer's contiguous kernel due to block-table accesses, extra branches, and variable sequence lengths.[^1] They judged the overhead small because it touches only the attention operator, and vLLM still won end to end.
 
-FlashInfer generalized software page tables into a Compressed Sparse Row (CSR) block-sparse layout (`kv_page_indptr`, `kv_page_indices`, `kv_last_page_len`), unifying ragged prefill and paged decode.[^7] It also exposed a blind spot in naive page sharing. Pointing 64 requests' `block_tables` at shared system-prompt blocks cuts HBM **capacity** 64x, yet during decode every request still reads those K/V blocks independently through its own query head. You saved VRAM, not HBM bandwidth. FlashInfer's **Cascade Attention** splits shared prefix blocks from per-request suffixes, evaluates the shared prefix once as a batched Tensor Core GEMM across all 64 queries, and merges partial suffix outputs via online log-sum-exp rescaling.[^7]
+FlashInfer generalized software page tables into a Block Sparse Row (BSR) layout (`paged_kv_indptr`, `paged_kv_indices`, `paged_kv_last_page_len`), unifying ragged prefill and paged decode.[^7] It also exposed a blind spot in naive page sharing. Pointing 64 requests' `block_tables` at shared system-prompt blocks cuts HBM **capacity** 64x, yet during decode every request still reads those K/V blocks independently through its own query head. You saved VRAM, not HBM bandwidth. FlashInfer's **Cascade Attention** splits shared prefix blocks from per-request suffixes, evaluates the shared prefix once as a batched Tensor Core GEMM across all 64 queries, and merges partial suffix outputs via online log-sum-exp rescaling.[^7]
 
 ## Inside `PagedAttention V1` and `V2`: coalescing tricks and Split-K
 
-Open vLLM's classic PagedAttention kernel (`csrc/attention/attention_kernels.cuh`) and the physical tensor shapes look bizarre at first glance.[^4] Instead of one uniform `[num_blocks, block_size, num_kv_heads, head_size]` layout, `K` and `V` use two completely different memory orders:
+Open vLLM's classic PagedAttention kernel and the physical tensor shapes look bizarre at first glance. This kernel is history. Its last version lived in [`csrc/libtorch_stable/attention/attention_kernels.cuh` at `258f8de`](https://github.com/vllm-project/vllm/blob/258f8de91f99b40a4dfb234e55a09e9493c6ece8/csrc/libtorch_stable/attention/attention_kernels.cuh), and vLLM deleted the V1 and V2 kernels in July 2026 ([#47361](https://github.com/vllm-project/vllm/pull/47361)). At the pin, decode runs through the V1 attention backends in [`vllm/v1/attention/backends/`](https://github.com/vllm-project/vllm/tree/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/attention/backends) (FlashAttention, FlashInfer, Triton and others). The classic kernel still teaches the mechanism, and the cache-write kernel that produces its layout, `reshape_and_cache`, still ships.[^4] Instead of one uniform `[num_blocks, block_size, num_kv_heads, head_size]` layout, `K` and `V` use two completely different memory orders:
 
 - **`K_cache`:** `[num_blocks, num_kv_heads, head_size / x, block_size, x]`, with $$x = 16 / \text{sizeof}(\text{scalar\_t})$$ ($$x = 8$$ elements for FP16 or BF16).
 - **`V_cache`:** `[num_blocks, num_kv_heads, head_size, block_size]`.
@@ -121,7 +121,7 @@ Now check $$PV$$. Output dimension $$o_d = \sum_t p_t V_{d, t}$$ reduces across 
 
 Again, **512 unbroken contiguous bytes** in one `LDG.128` warp transaction, followed by a warp shuffle across the 2 lanes per row.
 
-The kernel below strips template macros and FP8 scaling out of vLLM's `attention_kernels.cuh` while preserving the exact `block_table` indirection, `X = 16 / sizeof(bf16)` vectorization, and coalesced `K`/`V` indexing:[^4]
+The kernel below strips template macros and FP8 scaling out of the last version of vLLM's `attention_kernels.cuh` (`258f8de`) while preserving the exact `block_table` indirection, `X = 16 / sizeof(bf16)` vectorization, and coalesced `K`/`V` indexing:[^4]
 
 ```cpp
 // Condensed walkthrough of vLLM PagedAttention inner-loop memory math
@@ -210,14 +210,17 @@ __global__ void paged_attention_decode_walkthrough(
     // 8. Reduce partial dot product across the 2 lanes of this thread group.
     qk += __shfl_xor_sync(0xffffffff, qk, 1);
     const int token_idx = block_idx * BLOCK_SIZE + tg_idx;
-    if (tg_offset == 0 && token_idx < seq_len) {
+    if (tg_offset == 0) {
+      // Padded slots in the last block get 0 so the P*V pass never reads uninitialized SMEM.
+      const bool valid = token_idx < seq_len;
       qk *= scale;
-      logits[token_idx] = qk;
-      qk_max = fmaxf(qk_max, qk);
+      logits[token_idx] = valid ? qk : 0.0f;
+      if (valid) qk_max = fmaxf(qk_max, qk);
     }
   }
 
-  // (Block-wide max reduction and softmax normalization over logits[0..seq_len-1] omitted.)
+  // (Block-wide max reduction and softmax normalization over logits[0..seq_len-1] omitted.
+  //  vLLM also zeroes V for the padded tail tokens so 0 * garbage cannot produce NaN.)
   __syncthreads();
 
   // 9. P * V phase: V is [HEAD_SIZE, BLOCK_SIZE] so 16 tokens for one head dim sit contiguous.
@@ -262,11 +265,11 @@ Lines 6 and 10 expose two structural costs. First, coalesced decode reads requir
 
 ### Why `PagedAttention V1` starves Hopper SMs, and how `V2` (Split-K) saves it
 
-`PagedAttention V1` launches `dim3 grid(num_heads, num_seqs, 1)`: one CTA per `(head, seq)` pair, looping serially over that sequence's entire KV cache.
+`PagedAttention V1` launched `dim3 grid(num_heads, num_seqs, 1)`: one CTA per `(head, seq)` pair, looping serially over that sequence's entire KV cache.
 
-That grid collapses at low batch size and long context. On a TP=4 H100 SXM5 running Llama-3.1-70B (132 SMs, 16 query heads per GPU), 4 concurrent users decoding 32K contexts launch just $$16 \times 4 = 64$$ thread blocks. **More than half the chip sits idle**, while each CTA pins a 32K-float `logits` array (128 KiB) in SMEM, capping occupancy at one CTA per SM.
+That grid collapses at low batch size and long context. Take a hypothetical V1 launch on a TP=4 H100 SXM5 running Llama-3.1-70B (132 SMs, 16 query heads per GPU): 4 concurrent users decoding 32K contexts would launch just $$16 \times 4 = 64$$ thread blocks. **More than half the chip would sit idle**, and each CTA would pin a 32K-float `logits` array (128 KiB) in SMEM, capping occupancy at one CTA per SM. vLLM's dispatcher never ran V1 that far. The heuristic below sent anything over 8,192 tokens to V2.
 
-`PagedAttention V2` fixes SM starvation using the exact Split-K sequence-parallel reduction formalized by Tri Dao et al. in **Flash-Decoding**.[^8] `V2` slices each sequence along `grid.z` into `_PARTITION_SIZE = 512`-token chunks:
+`PagedAttention V2` fixed SM starvation with sequence-level parallelism ([#1348](https://github.com/vllm-project/vllm/pull/1348), October 2023), the same split-K reduction Dao et al. describe as **Flash-Decoding**.[^8] `V2` sliced each sequence along `grid.z` into `_PARTITION_SIZE = 512`-token chunks:
 
 $$\text{num\_partitions} = \left\lceil \frac{S}{512} \right\rceil$$
 
@@ -274,7 +277,7 @@ On our 4-sequence, 32K batch, `grid.z` becomes 64, expanding the grid from 64 to
 
 $$M = \max_p m_p, \qquad O = \frac{\sum_p \ell_p \cdot e^{m_p - M} \cdot o_p}{\sum_p \ell_p \cdot e^{m_p - M}}$$
 
-When concurrency is already high, `V2`'s extra launch and global scratch round-trips cost more than they save. So vLLM switches dynamically:[^4]
+When concurrency is already high, `V2`'s extra launch and global scratch round-trips cost more than they save. So vLLM's V0 dispatcher switched dynamically ([`paged_attn.py` in v0.6.0](https://github.com/vllm-project/vllm/blob/v0.6.0/vllm/attention/ops/paged_attn.py#L119-L127)):[^4]
 
 ```python
 use_v1 = (
@@ -283,28 +286,29 @@ use_v1 = (
 )
 ```
 
-Above 8,192 tokens, `V1`'s SMEM footprint exceeds 32 KiB per CTA and hurts occupancy, so `V2` always runs. Below 8,192 tokens, `num_seqs * num_heads > 512` already delivers at least 4 CTAs per H100 SM, making `V1` faster.
+Above 8,192 tokens, `V1`'s logits buffer would exceed 32 KiB per CTA (8,192 × 4 bytes), and the source comment says V2 runs there "to avoid shared memory shortage". Below 8,192 tokens, `num_seqs * num_heads > 512` means at least 513 CTAs, about 3.9 per H100 SM, enough parallel work that V1 can skip V2's reduction pass.
 
 ## The block-size tension: fragmentation vs. TMA and `gather4`
 
-Kwon et al.'s 2023 Ampere sweep picked `B = 16` as vLLM's default: `B = 8` increased software table overhead and weakened coalescing, while `B = 64` inflated tail waste on short ShareGPT prompts.[^1]
+Kwon et al.'s 2023 A100 sweep (§7.2) found block sizes 16 to 128 performed best on ShareGPT. On Alpaca only 16 and 32 worked well, because sequences became shorter than the block. Blocks that are too small "may not fully utilize the GPU's parallelism". They settled on `B = 16` as vLLM's default, and it is still the default at the pin.[^1][^4]
 
-Four competing forces broke that `B = 16` consensus on Hopper and Blackwell:
+Four competing forces pull on that `B = 16` default on Hopper and Blackwell:
 
 1. **Prefix-caching resolution pulls `B` toward 1.** When two prompts share a 250-token instruction, `B = 16` matches 240 tokens and recomputes 10; `B = 128` matches 128 and recomputes 122. SGLang and FlashInfer even support `page_size = 1` for token-granular radix trees and sparse tree masks, cutting tail waste to 0.00%.[^7]
 2. **Tail internal fragmentation pulls `B` down.** Every active sequence wastes $$(B - 1)/2$$ token slots on average inside its final block across all layers. Going from `B = 16` to `B = 256` multiplies tail HBM waste roughly 16x on short batches.
-3. **Hopper TMA (`cp.async.bulk.tensor`) and `WGMMA` pull `B` up to 64 or 128.** FlashAttention-3 (`SM90`) reaches 740 to 840 TFLOPs/s in BF16 (1.2 to 1.3 PFLOPs/s in FP8) by dedicating producer warps to Hopper's hardware **Tensor Memory Accelerator (TMA)** via `cp.async.bulk.tensor`, streaming whole 2D tiles into swizzled SMEM while consumer warpgroups execute asynchronous `WGMMA` instructions (`kBlockN = 64` or `128` rows).[^9] Check `get_pagedkv_tma` in FlashAttention-3's `hopper/flash_api.cpp`:[^10]
+3. **Hopper TMA (`cp.async.bulk.tensor`) and `WGMMA` pull `B` up, but only for prefill-shaped work.** FlashAttention-3 (`SM90`) reaches up to 740 TFLOPs/s in FP16 and close to 1.2 PFLOPs/s in FP8 by dedicating producer warps to Hopper's hardware **Tensor Memory Accelerator (TMA)** via `cp.async.bulk.tensor`, streaming whole 2D tiles into swizzled SMEM while consumer warpgroups execute asynchronous `WGMMA` instructions.[^9] Check `get_pagedkv_tma` in FlashAttention-3's `hopper/flash_api.cpp`:[^10]
 
 ```cpp
-// Dao-AILab/flash-attention: hopper/flash_api.cpp
-// TMA paged-KV fast path requires each page to cleanly tile kBlockN.
-return params.page_size % kBlockN == 0
-    && params.seqlen_q * (params.h / params.h_k) > kBlockM;
+// Dao-AILab/flash-attention @ c840ef8: hopper/flash_api.cpp, get_pagedkv_tma().
+// kBlockM and kBlockN come from tile_size_fwd_sm90(...), the same config the kernel launches with.
+// Heuristic: when seqlen_q <= kBlockM, we're not compute bound, and somehow using TMA is slower,
+// at least for MLA.
+return params.page_size % kBlockN == 0 && params.seqlen_q * (params.h / params.h_k) > kBlockM;
 ```
 
-That modulo check breaks `B = 16`. Hopper's TMA moves contiguous 2D boxes; at `B = 16` and `kBlockN = 64` or `128`, one `WGMMA` tile spans 4 or 8 scattered blocks. Because a single TMA descriptor cannot jump pointers mid-tile, FlashAttention-3 rejects TMA at `B = 16` and falls back to thread-issued `cp.async` (`LDGSTS`), burning warp issue slots on address generation. Unlocking Hopper TMA paged KV requires `B = 64` or `128`.
+Both conditions matter. For `head_dim = 128`, `tile_size_fwd_sm90` sets `kBlockM = 128` and `kBlockN = 128` for causal or local BF16 attention, 176 for non-causal BF16, and 224 for FP8. So `B = 16` and `B = 64` never pass the modulo check, and `B = 128` passes only for causal BF16. Hopper's TMA moves contiguous 2D boxes, and one descriptor cannot jump between scattered pages mid-tile. The second condition rules out decode entirely. One query token times a GQA group of 8 (Llama-3.1-70B) is 8 rows, far below `kBlockM = 128`, so FA3 skips paged TMA for single-token decode at any page size. Without TMA, FA3's `PagedKVManager` loads paged K/V with thread-issued `cp.async` (`LDGSTS`), spending warp issue slots on address generation.[^10] On Hopper, paged TMA is a prefill and chunked-prefill optimization that needs `B` to be a multiple of `kBlockN`.
 
-4. **Blackwell (`SM100`) `.tile::gather4` narrows the gap without erasing it.** Blackwell's 5th-generation Tensor Cores (`tcgen05.mma` plus 256 KiB per-SM Tensor Memory, TMEM) add `cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes`.[^11] Instead of one contiguous box, `.tile::gather4` takes one column anchor and four runtime row indices `{col_idx, r0, r1, r2, r3}` to gather four non-contiguous rows directly into SMEM in one TMA issue.[^11] That rescues smaller blocks from Hopper's `cp.async` fallback. Still, filling a 128-row `tcgen05` tile at `B = 1` demands 32 `gather4` issues and 128 software `block_table` loads, whereas `B = 128` takes one descriptor and one lookup.
+4. **Blackwell (`SM100`) `.tile::gather4` narrows the gap without erasing it.** Blackwell's 5th-generation Tensor Cores (`tcgen05.mma` plus 256 KiB per-SM Tensor Memory, TMEM) add `cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes`.[^11] Instead of one contiguous box, `.tile::gather4` takes one column anchor and four runtime row indices `{col_idx, r0, r1, r2, r3}` to gather four non-contiguous rows directly into SMEM in one TMA issue.[^11] That gives smaller blocks a TMA path Hopper lacks. Still, filling a 128-row `tcgen05` tile at `B = 1` demands 32 `gather4` issues and 128 software `block_table` loads, whereas `B = 128` takes one descriptor and one lookup.
 
 ## Why `vAttention` asked: GPUs already have an MMU
 
@@ -312,13 +316,13 @@ Software page tables force every new attention kernel, Tensor Core ISA (`WGMMA`,
 
 Prabhu et al. (ASPLOS 2025) put that question to the test in **vAttention**.[^12] CUDA's Driver Virtual Memory Management (VMM) API separates virtual reservation from physical backing across four calls:[^13] `cuMemAddressReserve` reserves contiguous virtual addresses (zero physical HBM), `cuMemCreate` allocates a physical handle (`CUmemGenericAllocationHandle`), `cuMemMap` binds that handle into the virtual range, and `cuMemSetAccess` grants GPU access permissions.
 
-`vAttention` reserves a contiguous `max_model_len` virtual buffer per request slot upfront and maps physical pages on demand as tokens grow.[^12] Attention kernels see flat, contiguous tensors. Unmodified FlashAttention-2, FlashAttention-3, and FlashInfer kernels run untouched with full TMA support and zero `block_table` reads. Prabhu et al. measured up to **1.97x faster decode** than vLLM's PagedAttention kernel and **1.22x to 1.29x higher throughput** than paged FlashAttention and paged FlashInfer.[^12]
+`vAttention` reserves a contiguous `max_model_len` virtual buffer per request slot upfront and maps physical pages on demand as tokens grow.[^12] Attention kernels see flat, contiguous tensors. The non-paged kernels of FlashAttention-2, FlashAttention-3, and FlashInfer run unchanged with zero `block_table` reads. Prabhu et al. measured up to **1.99x higher decode throughput** than vLLM's PagedAttention kernel, and up to **1.18x and 1.23x higher end-to-end throughput** than the paged kernels of FlashAttention-2 and FlashInfer. With FlashAttention-3, which shipped without paging support, vAttention delivered 1.26x to 1.5x the throughput of paged FlashAttention-2.[^12]
 
 That speedup is genuine. Three hardware and driver traps still stop `vAttention` from replacing `PagedAttention` in production fleets.
 
 ### Trap 1: 2 MiB CUDA VMM granularity vs. GQA and Tensor Parallelism
 
-Call `cuMemGetAllocationGranularity` with `CU_MEM_ALLOC_GRANULARITY_MINIMUM` on Ampere or Hopper and CUDA returns **2 MiB** (2,097,152 bytes).[^13] You cannot map 16 KiB physical pages through stock CUDA VMM.
+Stock CUDA VMM maps physical memory in **2 MiB** pages (2,097,152 bytes). vAttention's API table notes that the `cu*` calls "support only 2MB pages".[^12] The driver reference documents the query, `cuMemGetAllocationGranularity`, but not the values it returns.[^13] You cannot map 16 KiB physical pages through stock CUDA VMM.
 
 On a modern GQA model sharded across Tensor Parallelism, 2 MiB is brutally coarse. Run the numbers for **Llama-3.1-70B** (`L = 80` layers, `H_kv = 8` KV heads, `head_dim = 128`, BF16) at **TP=4** (4x H100 80 GB, ~40 GiB KV budget per GPU):[^2]
 - Each GPU holds $$8 / 4 = 2$$ KV heads per layer.
@@ -327,13 +331,13 @@ On a modern GQA model sharded across Tensor Parallelism, 2 MiB is brutally coars
 
 $$\frac{2{,}097{,}152\text{ bytes}}{512\text{ bytes/token}} = 4{,}096\text{ tokens per page}$$
 
-On token one of a fresh request, mapping one 2 MiB page to each of the 160 tensors (80 layers, separate `K` and `V`) consumes **320 MiB per GPU** (1.28 GiB across TP=4), wasting **87.5%** on a 512-token prompt. At TP=8 (1 KV head/GPU, 256 bytes/token), one 2 MiB page spans **8,192 tokens**, still burning 320 MiB/GPU (2.56 GiB cluster-wide) for a 50-token prompt. Even packing `K` and `V` together leaves 2,048 tokens per page at TP=4.
+On token one of a fresh request, mapping one 2 MiB page to each of the 160 tensors (80 layers, separate `K` and `V`) consumes **320 MiB per GPU** (1.25 GiB across TP=4), wasting **87.5%** on a 512-token prompt. At TP=8 (1 KV head/GPU, 256 bytes/token), one 2 MiB page spans **8,192 tokens**, still burning 320 MiB/GPU (2.5 GiB cluster-wide) for a 50-token prompt. Even packing `K` and `V` together leaves 2,048 tokens per page at TP=4.
 
 Prabhu et al. hit this wall directly. `microsoft/vattention` forks and patches NVIDIA's Linux `open-gpu-kernel-modules` UVM driver (`nvidia-vattn-uvm-driver`) to expose **64 KiB, 128 KiB, and 256 KiB** physical page groups (`vMemReserve`, `vMemCreate`, `vMemMap`).[^12][^14] At 64 KiB on TP=4 Llama-3.1-70B, one page drops to 128 tokens. That works in a research cluster, but maintaining an out-of-tree GPU kernel driver across production fleets and rebasing on every NVIDIA security update is a heavy operational tax to dodge a `block_table` load.
 
 ### Trap 2: Host-CPU driver latency on the mapping path
 
-Allocating a PagedAttention block pops an integer from a CPU free list in nanoseconds. Growing a `vAttention` buffer crosses into the OS kernel driver to update GPU page tables. Prabhu et al. measured these exact per-page host latencies:[^12]
+Allocating a PagedAttention block pops an integer from a CPU free list in nanoseconds. Growing a `vAttention` buffer crosses into the OS kernel driver to update GPU page tables. Prabhu et al. measured these per-call host latencies (Table 3). The last two rows are this post's arithmetic on them:[^12]
 
 | Operation | Stock CUDA VMM (2 MiB) | `vAttention` 64 KiB | `vAttention` 128 KiB | `vAttention` 256 KiB |
 | :--- | :---: | :---: | :---: | :---: |
@@ -348,15 +352,15 @@ Crossing one page boundary on Llama-3.1-70B triggers **160 mappings per GPU**. E
 
 `vAttention` hides this behind **overlapped allocation** (a background CPU thread pre-maps the next page while the GPU decodes) and **deferred reclamation** (finished requests leave mappings warm for incoming slots).[^12] Steady-state single-token decode gives the background thread plenty of lead time. Bursty prefill arrivals can drain that pre-mapped buffer and push driver latency right back onto TTFT.
 
-### Trap 3: Hardware TLB reach collapse and coarse prefix sharing
+### Trap 3: Coarse prefix sharing, not TLB reach
 
-Dropping physical pages 32x from 2 MiB to 64 KiB multiplies hardware page table entries (PTEs) for a 40 GiB KV pool from **20,480** to **655,360**. Because hardware TLB entry counts are fixed, shrinking page size 32x cuts TLB reach 32x (Jia et al.'s 32 MiB Volta L1 TLB reach relied on 2 MiB pages; the same entries cover 1 MiB at 64 KiB).[^5] When 64 concurrent sequences hop across 160 separate virtual arrays and spill past L1/L2 TLB reach, hardware page walks stretch load latencies past 1,000 cycles.[^5]
+Dropping physical pages 32x from 2 MiB to 64 KiB multiplies page table entries (PTEs) for a 40 GiB KV pool from **20,480** to **655,360**. That looks like a TLB trap. On Volta, Jia et al. measured an L1 TLB reach of 32 MiB with 2 MiB entries, and a 1,029-cycle access when both L2 and the TLB miss.[^5] vAttention tested the fear directly and found no trap. Attention kernel latency "remains largely unaffected" with 64 KB pages compared with 2 MB pages, and the result held for Llama-3-70B and GPT-3-175B (§7.6.3). The authors credit attention's regular access pattern.[^12]
 
-Prefix sharing reveals an even deeper limit. Unlike `cudaMallocManaged` (which lacks aliasing), `cuMemMap` and `vMemMap` can alias multiple virtual buffers onto one physical page for shared prefixes or Copy-on-Write.[^12] Yet sharing granularity remains welded to the hardware page size (128 tokens at 64 KiB, or 4,096 tokens at stock 2 MiB), and virtual aliasing only deduplicates HBM capacity, never FlashInfer Cascade's shared-prefix read bandwidth. The moment your kernel becomes prefix-aware to batch shared reads across queries, the "zero kernel modification" premise is already gone.
+Prefix sharing is the real limit. Unlike `cudaMallocManaged` (which lacks aliasing), `cuMemMap` and `vMemMap` can alias multiple virtual buffers onto one physical page for shared prefixes or Copy-on-Write.[^12] Yet sharing granularity remains welded to the hardware page size (128 tokens at 64 KiB, or 4,096 tokens at stock 2 MiB), and virtual aliasing only deduplicates HBM capacity, never FlashInfer Cascade's shared-prefix read bandwidth. The moment your kernel becomes prefix-aware to batch shared reads across queries, the "zero kernel modification" premise is already gone.
 
 ## Quantifying the trade-off on Llama-3.1-70B (TP=4)
 
-Put concrete numbers on these competing forces for **Llama-3.1-70B (BF16, TP=4)** across software block sizes `B = 1` through `256`, `vAttention` 64 KiB pages, and stock 2 MiB CUDA VMM pages. Every value in the two tables below comes straight from this reproducible Python model:
+Put concrete numbers on these competing forces for **Llama-3.1-70B (BF16, TP=4)** across software block sizes `B = 1` through `256`, `vAttention` 64 KiB pages, and stock 2 MiB CUDA VMM pages. Every value in the first table below comes from this Python model. The second table is direct arithmetic on the same constants:
 
 ```python
 import math
@@ -436,10 +440,10 @@ Pair that with the per-decode-step translation workload for one 32,768-token seq
 
 | Configuration | Logical Blocks / 32K Seq | CTA Lookups / Step / Seq | Layer Index Traffic vs. 32 MiB KV | 40 GiB Pool Hardware PTEs |
 | :--- | :---: | :---: | :---: | :---: |
-| **Paged `B = 1`** | 32,768 | 41,943,040 | 2,048 KiB (6.250%) | 20,480 (2 MiB slab) |
-| **Paged `B = 16`** | 2,048 | 2,621,440 | 128 KiB (0.391%) | 20,480 (2 MiB slab) |
-| **Paged `B = 64`** | 512 | 655,360 | 32 KiB (0.098%) | 20,480 (2 MiB slab) |
-| **Paged `B = 128`** | 256 | 327,680 | 16 KiB (0.049%) | 20,480 (2 MiB slab) |
+| **Paged `B = 1`** | 32,768 | 41,943,040 | 2,048 KiB (6.250%) | 20,480 (if mapped with 2 MiB pages) |
+| **Paged `B = 16`** | 2,048 | 2,621,440 | 128 KiB (0.391%) | 20,480 (if mapped with 2 MiB pages) |
+| **Paged `B = 64`** | 512 | 655,360 | 32 KiB (0.098%) | 20,480 (if mapped with 2 MiB pages) |
+| **Paged `B = 128`** | 256 | 327,680 | 16 KiB (0.049%) | 20,480 (if mapped with 2 MiB pages) |
 | **`vAttention` 64 KiB** | 0 (HW MMU) | 0 | 0 KiB | **655,360** (64 KiB UVM) |
 | **CUDA VMM 2 MiB** | 0 (HW MMU) | 0 | 0 KiB | 20,480 (2 MiB VMM) |
 
@@ -447,48 +451,48 @@ The numbers draw three hard operational lines:
 
 - **Do not default to `B = 1` for long-context decode.** Zero fragmentation hides 8.0 MiB of page tables competing for Hopper's 50 MiB L2 cache, 41.9 million CTA lookups per step per sequence, and 128 page hops per 128-row tile. Reserve `B = 1` for radix-tree or sparse-tree workloads running GQA-fused FlashInfer kernels.
 - **Stock 2 MiB CUDA VMM fails on TP-sharded GQA.** Wasting **83.62%** (16.72 GiB per GPU) on a 64-sequence short batch and **12.00%** even at 12.9K mean context recreates the 2022 contiguous-allocation failure.
-- **`B = 64` and `B = 128` win on Hopper and Blackwell.** Moving from `B = 16` to `B = 64` adds just 123.8 MiB of tail waste across a 64-sequence short batch (0.3% of a 40 GiB KV pool) and 0.22% at long context, cutting `block_table` lookups 4x and clearing FlashAttention-3's `page_size % kBlockN == 0` TMA gate for 64-row tiles. Going to `B = 128` adds another 125 MiB on short batches (0.47% at long context) and hits **100% single-box TMA fill on 64-row and 128-row `WGMMA`/`tcgen05` tiles**, shrinking translation traffic to 0.049% of KV bytes while keeping the hardware TLB on 20,480 2 MiB huge pages.
+- **`B = 64` and `B = 128` are the better long-context defaults.** Moving from `B = 16` to `B = 64` adds just 123.8 MiB of tail waste across a 64-sequence short batch (0.3% of a 40 GiB KV pool) and 0.22% at long context, while cutting `block_table` lookups 4x. Going to `B = 128` adds another 125 MiB on short batches (0.47% at long context) and shrinks translation traffic to 0.049% of KV bytes. On Hopper, `B = 128` also matches FlashAttention-3's `kBlockN` for causal BF16 at `head_dim = 128`, which its paged TMA path needs for prefill. Single-token decode does not take that path at any block size.
 
 ## What it would take for the hardware MMU to win
 
-Software `block_table` paging is a workaround for three gaps in today's GPU memory stack.
+Software `block_table` paging is a workaround for two gaps in today's GPU memory stack.
 
-If NVIDIA shipped native 64 KiB granularity in stock CUDA VMM (no out-of-tree UVM driver fork), widened GPU L1/L2 TLBs to keep 50+ GiB of 64 KiB pages warm without page walks, and added a stream-ordered, device-triggerable batch remap primitive so 160 layers remap in microseconds without host round-trips, `vAttention` would become hard to beat on dense attention.
+If NVIDIA shipped native 64 KiB granularity in stock CUDA VMM (no out-of-tree UVM driver fork) and added a stream-ordered, device-triggerable batch remap primitive so 160 layers remap without host round-trips, `vAttention` would become hard to beat on dense attention.
 
 Even then, software page tables will not vanish. Hybrid models mixing sliding windows, state-space recurrences, and MLA need unified byte slabs that recycle physical slots across incompatible layer geometries without touching the OS driver (see [The KV Cache Ledger]({% post_url 2026-12-29-kv-cache-ledger-and-cache-kinds-as-types %})). Shared-prefix traffic needs FlashInfer Cascade's hierarchical metadata to avoid reading identical system prompts 64 times per step, and speculative decoding plus sparse attention index arbitrary non-contiguous token subsets inside a sequence.
 
-Until GPU MMUs grow fast, fine-grained, batch-remappable page tables with huge TLB reach, stop clinging to `B = 16` defaults inherited from 2023 Ampere SIMT kernels. Align `block_size` to your Tensor Core TMA tile height (`64` or `128`), fuse GQA query heads so software page-table loads amortize across the group, and let the GPU's real 2 MiB hardware TLB do the job it already excels at: translating your flat backing slab at wire speed.
+Until stock CUDA VMM offers fine-grained, batch-remappable mappings, stop clinging to the `B = 16` default inherited from 2023 Ampere SIMT kernels. Align `block_size` to your kernel's KV tile (a multiple of `kBlockN`, which is 128 for FlashAttention-3's causal BF16 prefill at `head_dim = 128`), fuse GQA query heads so software page-table loads amortize across the group, and let the hardware TLB translate the flat backing slab underneath.
 
 ## References
 
-[^1]: **Efficient Memory Management for Large Language Model Serving with PagedAttention:** Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica, SOSP 2023 (arXiv:2309.06180). Profiling of 20.4% to 38.2% KV utilization in contiguous baselines, 3.7% waste in vLLM, 20% to 26% kernel latency overhead vs. FasterTransformer, and block-size ablations. ([arXiv](https://arxiv.org/abs/2309.06180))
+[^1]: **Efficient Memory Management for Large Language Model Serving with PagedAttention:** Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica, SOSP 2023 (arXiv:2309.06180). Fig. 2 breakdown of KV-cache memory in the authors' Orca-style baselines (20.4% to 38.2% token states) and vLLM (96.3%), the §7.1 kernel microbenchmark (20% to 26% higher attention latency than FasterTransformer), and the §7.2 block-size study. ([arXiv](https://arxiv.org/abs/2309.06180))
 
 [^2]: **Llama-3.1-70B Model Architecture (`config.json`):** Meta AI. 80 transformer layers, 64 query attention heads, 8 GQA KV heads, `head_dim = 128`, `bfloat16`, `max_position_embeddings = 131072`. ([Hugging Face](https://huggingface.co/meta-llama/Llama-3.1-70B))
 
-[^3]: **NVIDIA CUDA C++ Programming Guide (Stream-Ordered Memory Allocator):** Official specification of implicit device-wide stream synchronization in legacy `cudaMalloc`/`cudaFree` versus non-blocking stream-ordered `cudaMallocAsync`/`cudaFreeAsync`. ([NVIDIA Docs](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html))
+[^3]: **NVIDIA CUDA Programming Guide, §4.3 Stream-Ordered Memory Allocator:** "Managing memory allocations using cudaMalloc and cudaFree causes the GPU to synchronize across all executing CUDA streams", and the stream-ordered `cudaMallocAsync`/`cudaFreeAsync` alternative. ([NVIDIA Docs](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/stream-ordered-memory-allocation.html))
 
-[^4]: **vLLM PagedAttention and KV Cache CUDA Kernels:** `csrc/attention/attention_kernels.cuh`, `paged_attention_v1.cu`, `paged_attention_v2.cu`, `csrc/cache_kernels.cu` (`reshape_and_cache`, `copy_blocks`), and the `use_v1` dispatch heuristic (`_PARTITION_SIZE = 512`). ([GitHub](https://github.com/vllm-project/vllm))
+[^4]: **vLLM PagedAttention and KV cache kernels, historical and at the pin:** The classic kernels as last shipped at `258f8de` ([`attention_kernels.cuh`](https://github.com/vllm-project/vllm/blob/258f8de91f99b40a4dfb234e55a09e9493c6ece8/csrc/libtorch_stable/attention/attention_kernels.cuh#L130), [`paged_attention_v1.cu`](https://github.com/vllm-project/vllm/blob/258f8de91f99b40a4dfb234e55a09e9493c6ece8/csrc/libtorch_stable/attention/paged_attention_v1.cu#L89), [`paged_attention_v2.cu`](https://github.com/vllm-project/vllm/blob/258f8de91f99b40a4dfb234e55a09e9493c6ece8/csrc/libtorch_stable/attention/paged_attention_v2.cu#L46)), deleted in [#47361](https://github.com/vllm-project/vllm/pull/47361). The `use_v1` heuristic and `_PARTITION_SIZE = 512` in [v0.6.0 `paged_attn.py`](https://github.com/vllm-project/vllm/blob/v0.6.0/vllm/attention/ops/paged_attn.py#L119-L127). The last [`copy_blocks_kernel`](https://github.com/vllm-project/vllm/blob/dd424571c8edaf7c68fe4ff400da8ef9f26a1e48/csrc/cache_kernels.cu#L75), removed in [#30967](https://github.com/vllm-project/vllm/pull/30967). At the pin `5df63a7`: [`reshape_and_cache`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/csrc/cache_kernels.cu#L773), the [partial-hit CoW redirect](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/core/single_type_kv_cache_manager.py#L389), [`copy_kv_cache_blocks_inplace`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/v1/worker/utils.py#L909), and [`DEFAULT_BLOCK_SIZE = 16`](https://github.com/vllm-project/vllm/blob/5df63a7203cdb9328d824a27b682e77c7b9928be/vllm/config/cache.py#L72).
 
-[^5]: **Dissecting the NVIDIA Volta GPU Architecture via Microbenchmarking:** Zhe Jia, Marco Maggioni, Benjamin Staiger, and Daniele Paolo Scarpazza (arXiv:1804.06826). Empirical characterization of virtually indexed L1 data cache, physically indexed L2 cache, and two-level GPU TLB reach (32 MiB L1 via 2 MiB pages, 8,192 MiB L2). ([arXiv](https://arxiv.org/abs/1804.06826))
+[^5]: **Dissecting the NVIDIA Volta GPU Architecture via Microbenchmarking:** Zhe Jia, Marco Maggioni, Benjamin Staiger, and Daniele Paolo Scarpazza (arXiv:1804.06826). Empirical characterization of virtually indexed L1 data cache, physically indexed L2 cache, two-level GPU TLB reach (32 MiB L1 via 2 MiB pages, 8,192 MiB L2), and a 1,029-cycle access when both L2 and the TLB miss (Fig. 3.2). ([arXiv](https://arxiv.org/abs/1804.06826))
 
-[^6]: **Dissecting the NVIDIA Hopper Architecture through Microbenchmarking and Multiple Level Analysis:** Weile Luo, Ruibo Fan, Zeyu Li, Dayou Du, Hongyuan Liu, Qiang Wang, and Xiaowen Chu (arXiv:2501.12084). Detailed Hopper H100 memory hierarchy, L2 cache partitioning, TMA, and `wgmma` microbenchmarks. ([arXiv](https://arxiv.org/abs/2501.12084))
+[^6]: **Dissecting the NVIDIA Hopper Architecture through Microbenchmarking and Multiple Level Analysis:** Weile Luo, Ruibo Fan, Zeyu Li, Dayou Du, Hongyuan Liu, Qiang Wang, and Xiaowen Chu (arXiv:2501.12084). Hopper memory hierarchy, L2 cache partitioning, TMA, and `wgmma` microbenchmarks. The paper reports no TLB measurements. ([arXiv](https://arxiv.org/abs/2501.12084))
 
-[^7]: **FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving:** Zihao Ye, Lequn Chen, Ruihang Lai, Wuwei Lin, Yineng Zhang, Stephanie Wang, Tianqi Chen, Baris Kasikci, Vinod Grover, Arvind Krishnamurthy, and Luis Ceze, MLSys 2025 (arXiv:2501.01005). CSR block-sparse KV representation (`indptr`, `indices`), NHD/HND layouts, `page_size` trade-offs, and Cascade Attention for shared prefixes. ([arXiv](https://arxiv.org/abs/2501.01005))
+[^7]: **FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving:** Zihao Ye, Lequn Chen, Ruihang Lai, Wuwei Lin, Yineng Zhang, Stephanie Wang, Tianqi Chen, Baris Kasikci, Vinod Grover, Arvind Krishnamurthy, and Luis Ceze, MLSys 2025 (arXiv:2501.01005). Block Sparse Row (BSR) KV representation (`indptr`, `indices`), NHD/HND layouts, `page_size` trade-offs, and Cascade Attention for shared prefixes. ([arXiv](https://arxiv.org/abs/2501.01005))
 
 [^8]: **Flash-Decoding for Long-Context Inference:** Tri Dao, Daniel Haziza, Francisco Massa, and Grigory Sizov, PyTorch Blog / Stanford CRFM (October 2023). Split-K sequence-length parallelization and online-softmax partition reduction for low-batch long-context decoding. ([PyTorch Blog](https://pytorch.org/blog/flash-decoding/))
 
-[^9]: **FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision:** Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao, NeurIPS 2024 (arXiv:2407.08608). Warp-specialized Hopper TMA (`cp.async.bulk.tensor`) and `WGMMA` execution achieving 740 to 840 TFLOPs/s in BF16 and 1.2 to 1.3 PFLOPs/s in FP8. ([arXiv](https://arxiv.org/abs/2407.08608))
+[^9]: **FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision:** Jay Shah, Ganesh Bikshandi, Ying Zhang, Vijay Thakkar, Pradeep Ramani, and Tri Dao, NeurIPS 2024 (arXiv:2407.08608). Warp-specialized Hopper TMA (`cp.async.bulk.tensor`) and `WGMMA` execution reaching up to 740 TFLOPs/s in FP16 and close to 1.2 PFLOPs/s in FP8. ([arXiv](https://arxiv.org/abs/2407.08608))
 
-[^10]: **Dao-AILab FlashAttention Repository (`hopper/flash_api.cpp`):** Hopper SM90 paged-KV TMA dispatch predicate `get_pagedkv_tma` checking `params.page_size % kBlockN == 0` alongside `mainloop_fwd_sm90_tma_gmma_ws.hpp`. ([GitHub](https://github.com/Dao-AILab/flash-attention))
+[^10]: **Dao-AILab FlashAttention repository at `c840ef8`:** The paged-KV TMA predicate [`get_pagedkv_tma` in `hopper/flash_api.cpp`](https://github.com/Dao-AILab/flash-attention/blob/c840ef83157aa79e3edf521076883cecea2c8e7b/hopper/flash_api.cpp#L415-L424), the SM90 forward tile sizes in [`hopper/tile_size.h`](https://github.com/Dao-AILab/flash-attention/blob/c840ef83157aa79e3edf521076883cecea2c8e7b/hopper/tile_size.h#L31-L33) (FP8 at [L46-L47](https://github.com/Dao-AILab/flash-attention/blob/c840ef83157aa79e3edf521076883cecea2c8e7b/hopper/tile_size.h#L46-L47)), and the `cp.async` fallback in [`hopper/paged_kv.h`](https://github.com/Dao-AILab/flash-attention/blob/c840ef83157aa79e3edf521076883cecea2c8e7b/hopper/paged_kv.h#L43).
 
 [^11]: **NVIDIA Parallel Thread Execution (PTX) ISA Documentation:** Specification of Hopper/Blackwell `cp.async.bulk.tensor`, Blackwell `sm_100` `.tile::gather4` four-row indexed TMA gather, and 5th-generation `tcgen05.mma` Tensor Core instructions. ([NVIDIA Docs](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html))
 
-[^12]: **vAttention: Dynamic Memory Management for Serving LLMs without PagedAttention:** Ramya Prabhu, Ajay Nayak, Jayashree Mohan, Ramachandran Ramjee, and Ashish Panwar, ASPLOS 2025 (arXiv:2405.04437). CUDA VMM and custom UVM page-size microbenchmarks (64 KiB, 128 KiB, 256 KiB, 2 MiB), overlapped allocation, deferred reclamation, and end-to-end throughput comparisons. ([arXiv](https://arxiv.org/abs/2405.04437))
+[^12]: **vAttention: Dynamic Memory Management for Serving LLMs without PagedAttention:** Ramya Prabhu, Ajay Nayak, Jayashree Mohan, Ramachandran Ramjee, and Ashish Panwar, ASPLOS 2025 (arXiv:2405.04437). Table 3 latencies for the CUDA VMM APIs (2 MB pages only) and the custom UVM APIs (64 KB, 128 KB, 256 KB page groups), overlapped allocation, deferred reclamation, up to 1.99× decode throughput over vLLM, up to 1.18× and 1.23× end-to-end throughput over paged FlashAttention-2 and FlashInfer, 1.26× to 1.5× with FlashAttention-3, and the §7.6.3 finding that 64 KB pages leave attention kernel latency largely unaffected. ([arXiv](https://arxiv.org/abs/2405.04437))
 
-[^13]: **NVIDIA CUDA Driver API: Virtual Memory Management:** Reference specifications for `cuMemAddressReserve`, `cuMemCreate`, `cuMemMap`, `cuMemSetAccess`, `cuMemUnmap`, and `cuMemGetAllocationGranularity` (2 MiB minimum physical granularity on Ampere/Hopper). ([NVIDIA Docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__VA.html))
+[^13]: **NVIDIA CUDA Driver API: Virtual Memory Management:** Reference specifications for `cuMemAddressReserve`, `cuMemCreate`, `cuMemMap`, `cuMemSetAccess`, `cuMemUnmap`, and `cuMemGetAllocationGranularity`. The reference does not list granularity values. ([NVIDIA Docs](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__VA.html))
 
 [^14]: **Microsoft `vattention` Repository:** Source code including `nvidia-vattn-uvm-driver`, modifying NVIDIA's Linux open GPU kernel modules to expose sub-2 MiB physical page sizes for GPU virtual memory mapping. ([GitHub](https://github.com/microsoft/vattention))
 
 ---
 
-*Disclaimer: Researched and drafted with AI assistance (Gemini 4 Neon). Direction, technical judgment, and final edits are mine; every claim is traceable to the sources cited above.*
+*Disclaimer: Researched and drafted with AI assistance (Gemini 4 Neon, Claude Opus 5.5). Direction, technical judgment, and final edits are mine; every claim is traceable to the sources cited above.*
